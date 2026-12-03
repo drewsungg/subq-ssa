@@ -1,5 +1,7 @@
 # Open-SSA (`subq-ssa`)
 
+**Repository:** https://github.com/drewsungg/subq-ssa
+
 An open-source, reproducible ultra-long-context language model architecture inspired by **SubQ Savant**, **DeepSeek NSA/DSA**, **MoBA**, **Quest**, **SeerAttention-R**, and **DuoAttention**:
 
 - **Subquadratic Sparse Attention (SSA):** GQA-aligned 2-level hierarchical block-sparse attention (`block_size=64`, `superblock_size=4096`) with bound-preserving `min/max` envelopes, learned compressed landmarks, and sink + sliding-window anchors.
@@ -31,7 +33,7 @@ pytest -v -s tests/test_m0_env.py
 | :--- | :--- | :---: |
 | **M0** | Repo scaffold, WSL2/Spark/CUDA env, `SSAConfig`, Triton smoke test | **Done** |
 | **M1** | Pure PyTorch reference SSA (`seq_len=512`, `fp64` `gradcheck`) | **Done** |
-| **M2** | Triton forward & hierarchical routing kernels (prefill + GQA decode) | Pending |
+| **M2** | Triton forward & hierarchical routing kernels (prefill + GQA decode) | **Done** |
 | **M3** | Triton split atomic-free backward (`dQ`, inverted-CSR `dK/dV`) & autograd | Pending |
 | **M4** | FP8 KIVI-aligned quant & 3-tier paged KV cache (1M–4M stress test) | Pending |
 | **M5** | YaRN RoPE + HF `Qwen3-8B` attention patch | Pending |
