@@ -1,0 +1,24 @@
+base_model_id: "toy-512"
+num_hidden_layers: 2
+num_attention_heads: 8
+num_key_value_heads: 2
+head_dim: 64
+qk_norm: true
+
+block_size: 64
+superblock_size: 256
+n_sink_blocks: 1
+n_window_blocks: 2
+k_min: 1
+k_max: 4
+selection_mode: "topk"
+nucleus_tau: 0.95
+router_type: "envelope"
+envelope_lambda: 1.0
+fusion_mode: "unified"
+
+enable_duo_attention: false
+kv_dtype: "bf16"
+kv_backend: "auto"
+gpu_hot_blocks_per_head: 64
+max_context_length: 4096

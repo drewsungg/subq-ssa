@@ -1,0 +1,506 @@
+"""Content-dependent hierarchical block router, compressor, and Lightning Indexer."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from .config import SSAConfig
+
+
+@dataclass
+class RouterOutput:
+    """Outputs of the hierarchical block router."""
+
+    block_indices: torch.Tensor  # [B, H_kv, M_q, K_tot], int32, ascending + trailing -1
+    block_scores: torch.Tensor   # [B, H_kv, M_q, M_kv], float
+    k_min: torch.Tensor          # [B, M_kv, H_kv, D]
+    k_max: torch.Tensor          # [B, M_kv, H_kv, D]
+    k_cmp: torch.Tensor | None   # [B, M_kv, H_kv, D]
+    v_cmp: torch.Tensor | None   # [B, M_kv, H_kv, D]
+
+
+def _acc_dtype(dtype: torch.dtype) -> torch.dtype:
+    return torch.float64 if dtype == torch.float64 else torch.float32
+
+
+def compute_block_envelopes(
+    k: torch.Tensor,
+    block_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute bound-preserving per-block min/max key envelopes.
+
+    Args:
+        k: Key tensor of shape [B, N_kv, H_kv, D].
+        block_size: Fine block size B.
+
+    Returns:
+        Tuple (k_min, k_max) each of shape [B, M_kv, H_kv, D].
+    """
+    bsz, n_kv, h_kv, d = k.shape
+    m_kv = math.ceil(n_kv / block_size)
+    padded_n = m_kv * block_size
+    pad = padded_n - n_kv
+
+    if pad > 0:
+        pad_min = torch.full((bsz, pad, h_kv, d), float("inf"), device=k.device, dtype=k.dtype)
+        pad_max = torch.full((bsz, pad, h_kv, d), float("-inf"), device=k.device, dtype=k.dtype)
+        k_for_min = torch.cat([k, pad_min], dim=1)
+        k_for_max = torch.cat([k, pad_max], dim=1)
+    else:
+        k_for_min = k
+        k_for_max = k
+
+    k_min = k_for_min.view(bsz, m_kv, block_size, h_kv, d).amin(dim=2)
+    k_max = k_for_max.view(bsz, m_kv, block_size, h_kv, d).amax(dim=2)
+    return k_min, k_max
+
+
+def compute_superblock_envelopes(
+    k_min: torch.Tensor,
+    k_max: torch.Tensor,
+    blocks_per_superblock: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compose fine-block envelopes into lossless Level-0 superblock envelopes."""
+    bsz, m_kv, h_kv, d = k_min.shape
+    m_0 = math.ceil(m_kv / blocks_per_superblock)
+    pad = m_0 * blocks_per_superblock - m_kv
+
+    if pad > 0:
+        pad_min = torch.full(
+            (bsz, pad, h_kv, d), float("inf"), device=k_min.device, dtype=k_min.dtype
+        )
+        pad_max = torch.full(
+            (bsz, pad, h_kv, d), float("-inf"), device=k_max.device, dtype=k_max.dtype
+        )
+        k_min_pad = torch.cat([k_min, pad_min], dim=1)
+        k_max_pad = torch.cat([k_max, pad_max], dim=1)
+    else:
+        k_min_pad = k_min
+        k_max_pad = k_max
+
+    k_min_0 = k_min_pad.view(bsz, m_0, blocks_per_superblock, h_kv, d).amin(dim=2)
+    k_max_0 = k_max_pad.view(bsz, m_0, blocks_per_superblock, h_kv, d).amax(dim=2)
+    return k_min_0, k_max_0
+
+
+def envelope_block_scores(
+    q: torch.Tensor,
+    k_min: torch.Tensor,
+    k_max: torch.Tensor,
+    sm_scale: float | None = None,
+) -> torch.Tensor:
+    """Compute exact channel-wise upper bound on max_{t in B_j} <q, k_t>.
+
+    Args:
+        q: Query tensor of shape [B, N_q, H_q, D].
+        k_min: Block min keys of shape [B, M_kv, H_kv, D].
+        k_max: Block max keys of shape [B, M_kv, H_kv, D].
+        sm_scale: Optional softmax scale (defaults to 1 / sqrt(D)).
+
+    Returns:
+        Upper-bound scores of shape [B, H_q, N_q, M_kv] in acc_dtype.
+    """
+    bsz, n_q, h_q, d = q.shape
+    m_kv, h_kv = k_min.shape[1], k_min.shape[2]
+    g = h_q // h_kv
+    scale = (1.0 / math.sqrt(d)) if sm_scale is None else sm_scale
+    acc = _acc_dtype(q.dtype)
+
+    q_acc = q.to(acc).view(bsz, n_q, h_kv, g, d)
+    q_pos = q_acc.clamp_min(0.0)
+    q_neg = q_acc.clamp_max(0.0)
+
+    k_max_acc = k_max.to(acc)
+    k_min_acc = k_min.to(acc)
+
+    # [B, H_kv, G, N_q, M_kv]
+    upper = (
+        torch.einsum("bnhgd,bmhd->bhgnm", q_pos, k_max_acc)
+        + torch.einsum("bnhgd,bmhd->bhgnm", q_neg, k_min_acc)
+    ) * scale
+    return upper.reshape(bsz, h_q, n_q, m_kv)
+
+
+class BlockLandmarkCompressor(nn.Module):
+    """Differentiable per-block landmark compressor initialized to mean-pooling."""
+
+    def __init__(self, num_key_value_heads: int, head_dim: int, block_size: int) -> None:
+        super().__init__()
+        self.num_key_value_heads = num_key_value_heads
+        self.head_dim = head_dim
+        self.block_size = block_size
+
+        self.pos_emb = nn.Parameter(torch.zeros(num_key_value_heads, block_size, head_dim))
+        self.pool_w = nn.Parameter(torch.zeros(num_key_value_heads, head_dim))
+        self.proj_k = nn.Parameter(torch.zeros(num_key_value_heads, head_dim, head_dim))
+        self.proj_v = nn.Parameter(torch.zeros(num_key_value_heads, head_dim, head_dim))
+        self.beta_k = nn.Parameter(torch.ones(num_key_value_heads, 1))
+        self.beta_v = nn.Parameter(torch.ones(num_key_value_heads, 1))
+
+    def forward(self, k: torch.Tensor, v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compress [B, N_kv, H_kv, D] keys/values into [B, M_kv, H_kv, D] landmarks."""
+        bsz, n_kv, h_kv, d = k.shape
+        m_kv = math.ceil(n_kv / self.block_size)
+        padded_n = m_kv * self.block_size
+        pad = padded_n - n_kv
+
+        acc = _acc_dtype(k.dtype)
+        k_acc = k.to(acc)
+        v_acc = v.to(acc)
+
+        if pad > 0:
+            zeros = torch.zeros((bsz, pad, h_kv, d), device=k.device, dtype=acc)
+            k_pad = torch.cat([k_acc, zeros], dim=1)
+            v_pad = torch.cat([v_acc, zeros], dim=1)
+        else:
+            k_pad = k_acc
+            v_pad = v_acc
+
+        k_blk = k_pad.view(bsz, m_kv, self.block_size, h_kv, d)
+        v_blk = v_pad.view(bsz, m_kv, self.block_size, h_kv, d)
+
+        tok_idx = torch.arange(padded_n, device=k.device)
+        valid_tok = (tok_idx < n_kv).view(1, m_kv, self.block_size, 1)  # [1, M_kv, B_blk, 1]
+
+        # Intra-block positional bias + learned softmax pooling
+        pos = self.pos_emb.to(acc).permute(1, 0, 2).view(1, 1, self.block_size, h_kv, d)
+        logits = torch.einsum("bmthd,hd->bmth", k_blk + pos, self.pool_w.to(acc))
+        logits = logits.masked_fill(~valid_tok, float("-inf"))
+        alpha = torch.softmax(logits, dim=2).masked_fill(~valid_tok, 0.0)  # [B, M_kv, B_blk, H_kv]
+
+        k_pool = torch.einsum("bmth,bmthd->bmhd", alpha, k_blk)
+        v_pool = torch.einsum("bmth,bmthd->bmhd", alpha, v_blk)
+
+        valid_f = valid_tok.to(acc).unsqueeze(-1)  # [1, M_kv, B_blk, 1, 1]
+        valid_count = valid_f.sum(dim=2).clamp_min(1.0)  # [1, M_kv, 1, 1]
+        k_mean = (k_blk * valid_f).sum(dim=2) / valid_count
+        v_mean = (v_blk * valid_f).sum(dim=2) / valid_count
+
+        k_cmp = (
+            torch.einsum("bmhd,hde->bmhe", k_pool, self.proj_k.to(acc))
+            + self.beta_k.to(acc).view(1, 1, h_kv, 1) * k_mean
+        )
+        v_cmp = (
+            torch.einsum("bmhd,hde->bmhe", v_pool, self.proj_v.to(acc))
+            + self.beta_v.to(acc).view(1, 1, h_kv, 1) * v_mean
+        )
+        return k_cmp.to(k.dtype), v_cmp.to(v.dtype)
+
+
+class LightningIndexer(nn.Module):
+    """DeepSeek-V3.2-style ReLU low-rank indexer for fast block scoring."""
+
+    def __init__(
+        self,
+        num_attention_heads: int,
+        num_key_value_heads: int,
+        head_dim: int,
+        index_heads: int = 4,
+        index_dim: int | None = None,
+    ) -> None:
+        super().__init__()
+        self.num_key_value_heads = num_key_value_heads
+        self.head_dim = head_dim
+        self.index_heads = index_heads
+        self.index_dim = min(64, head_dim) if index_dim is None else index_dim
+
+        self.q_proj = nn.Linear(head_dim, index_heads * self.index_dim, bias=False)
+        self.w_proj = nn.Linear(head_dim, index_heads, bias=False)
+        self.k_proj = nn.Linear(head_dim, self.index_dim, bias=False)
+
+    def forward(self, q_tile_kv: torch.Tensor, k_desc: torch.Tensor) -> torch.Tensor:
+        """Score query tiles [B, M_q, H_kv, D] against block descriptors [B, M_kv, H_kv, D].
+
+        Returns:
+            Scores of shape [B, H_kv, M_q, M_kv].
+        """
+        bsz, m_q, h_kv, _ = q_tile_kv.shape
+        acc = _acc_dtype(q_tile_kv.dtype)
+
+        q_idx = self.q_proj(q_tile_kv).view(
+            bsz, m_q, h_kv, self.index_heads, self.index_dim
+        ).to(acc)
+        w_idx = self.w_proj(q_tile_kv).to(acc)  # [B, M_q, H_kv, H_I]
+        k_idx = self.k_proj(k_desc).to(acc)     # [B, M_kv, H_kv, d_I]
+
+        # [B, H_kv, M_q, M_kv, H_I]
+        prod = torch.einsum("bmhrd,bnhd->bhmrn", q_idx, k_idx) / math.sqrt(self.index_dim)
+        act = F.relu(prod)
+        # w_idx: [B, M_q, H_kv, H_I] -> [B, H_kv, M_q, H_I, 1]
+        scores = (act * w_idx.permute(0, 2, 1, 3).unsqueeze(-1)).sum(dim=3)
+        return scores
+
+
+class HierarchicalBlockRouter(nn.Module):
+    """2-level content-dependent GQA-aligned hierarchical block router."""
+
+    def __init__(
+        self,
+        config: SSAConfig,
+        superblock_threshold: int = 4096,
+        top_k_superblocks: int = 16,
+    ) -> None:
+        super().__init__()
+        self.config = config
+        self.superblock_threshold = superblock_threshold
+        self.top_k_superblocks = top_k_superblocks
+
+        need_cmp = config.router_type == "hybrid_cmp" or config.fusion_mode == "gated_tripath"
+        self.compressor: BlockLandmarkCompressor | None = (
+            BlockLandmarkCompressor(
+                config.num_key_value_heads, config.head_dim, config.block_size
+            )
+            if need_cmp
+            else None
+        )
+        self.lightning_indexer: LightningIndexer | None = (
+            LightningIndexer(
+                config.num_attention_heads, config.num_key_value_heads, config.head_dim
+            )
+            if config.router_type == "lightning_fp8"
+            else None
+        )
+
+    def _causal_tile_bounds(
+        self,
+        n_q: int,
+        m_q: int,
+        m_kv: int,
+        q_offset: int,
+        q_block_size: int,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        blk_sz = self.config.block_size
+        m_idx = torch.arange(m_q, device=device)
+        q_start = q_offset + m_idx * q_block_size
+        q_end = torch.clamp(q_start + q_block_size - 1, max=q_offset + n_q - 1)
+        max_causal_blk = torch.clamp(q_end // blk_sz, max=m_kv - 1)  # [M_q]
+        min_q_blk = q_start // blk_sz  # [M_q]
+
+        j_idx = torch.arange(m_kv, device=device).view(1, m_kv)
+        causal_mask = j_idx <= max_causal_blk.view(m_q, 1)  # [M_q, M_kv]
+
+        sink_mask = (j_idx < self.config.n_sink_blocks) & causal_mask
+        win_start = torch.clamp(min_q_blk - self.config.n_window_blocks, min=0)
+        win_mask = (j_idx >= win_start.view(m_q, 1)) & causal_mask
+        anchor_mask = (sink_mask | win_mask).view(1, 1, m_q, m_kv)
+
+        return causal_mask.view(1, 1, m_q, m_kv), anchor_mask, q_start, q_end
+
+    def _superblock_candidate_mask(
+        self,
+        q: torch.Tensor,
+        k_min: torch.Tensor,
+        k_max: torch.Tensor,
+        m_q: int,
+        q_block_size: int,
+        max_causal_blk: torch.Tensor,
+        sm_scale: float,
+    ) -> torch.Tensor:
+        bsz, n_q, h_q, d = q.shape
+        m_kv, h_kv = k_min.shape[1], k_min.shape[2]
+        g = h_q // h_kv
+        blocks_per_sb = self.config.superblock_size // self.config.block_size
+
+        k_min_0, k_max_0 = compute_superblock_envelopes(k_min, k_max, blocks_per_sb)
+        m_0 = k_min_0.shape[1]
+
+        # [B, H_q, N_q, M_0] -> max over GQA heads -> [B, H_kv, N_q, M_0]
+        sb_scores = envelope_block_scores(q, k_min_0, k_max_0, sm_scale=sm_scale)
+        sb_scores = sb_scores.view(bsz, h_kv, g, n_q, m_0).amax(dim=2)
+
+        # Pool query tokens into M_q tiles by max
+        pad_q = m_q * q_block_size - n_q
+        if pad_q > 0:
+            sb_scores = F.pad(sb_scores, (0, 0, 0, pad_q), value=float("-inf"))
+        sb_tile = sb_scores.view(bsz, h_kv, m_q, q_block_size, m_0).amax(dim=3)  # [B, H_kv, M_q, M_0]
+
+        max_causal_sb = max_causal_blk // blocks_per_sb
+        sb_j = torch.arange(m_0, device=q.device).view(1, 1, 1, m_0)
+        sb_causal = sb_j <= max_causal_sb.view(1, 1, m_q, 1)
+        sb_tile = sb_tile.masked_fill(~sb_causal, float("-inf"))
+
+        k0 = min(self.top_k_superblocks, m_0)
+        top_sb = sb_tile.topk(k0, dim=-1).indices  # [B, H_kv, M_q, k0]
+        sb_mask = torch.zeros((bsz, h_kv, m_q, m_0), device=q.device, dtype=torch.bool)
+        sb_mask.scatter_(-1, top_sb, True)
+        sb_mask = sb_mask & sb_causal
+
+        # Expand back to fine blocks [B, H_kv, M_q, M_kv]
+        fine_mask = sb_mask.unsqueeze(-1).expand(bsz, h_kv, m_q, m_0, blocks_per_sb)
+        return fine_mask.reshape(bsz, h_kv, m_q, m_0 * blocks_per_sb)[..., :m_kv]
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor | None = None,
+        q_offset: int = 0,
+        q_block_size: int | None = None,
+        duo_head_mask: torch.Tensor | None = None,
+    ) -> RouterOutput:
+        """Route query tiles to causal fine KV blocks.
+
+        Args:
+            q: [B, N_q, H_q, D]
+            k: [B, N_kv, H_kv, D]
+            v: Optional [B, N_kv, H_kv, D] (required if compressor is active)
+            q_offset: Global token offset of q[:, 0].
+            q_block_size: Query tile size (defaults to 1 if N_q==1 else config.block_size).
+            duo_head_mask: Optional bool tensor [H_kv]; True=Retrieval, False=Streaming.
+        """
+        bsz, n_q, h_q, d = q.shape
+        n_kv, h_kv = k.shape[1], k.shape[2]
+        g = h_q // h_kv
+        blk_sz = self.config.block_size
+        qb = (1 if n_q == 1 else blk_sz) if q_block_size is None else q_block_size
+        m_q = math.ceil(n_q / qb)
+        m_kv = math.ceil(n_kv / blk_sz)
+        sm_scale = 1.0 / math.sqrt(d)
+        acc = _acc_dtype(q.dtype)
+
+        k_min, k_max = compute_block_envelopes(k, blk_sz)
+        k_cmp: torch.Tensor | None = None
+        v_cmp: torch.Tensor | None = None
+        if self.compressor is not None:
+            v_in = k if v is None else v
+            k_cmp, v_cmp = self.compressor(k, v_in)
+
+        causal_mask, anchor_mask, _, q_end = self._causal_tile_bounds(
+            n_q, m_q, m_kv, q_offset, qb, q.device
+        )
+        max_causal_blk = torch.clamp(q_end // blk_sz, max=m_kv - 1)
+
+        if m_kv > self.superblock_threshold:
+            cand_fine_mask = self._superblock_candidate_mask(
+                q, k_min, k_max, m_q, qb, max_causal_blk, sm_scale
+            )
+        else:
+            cand_fine_mask = torch.ones((bsz, h_kv, m_q, m_kv), device=q.device, dtype=torch.bool)
+
+        far_cand_mask = causal_mask & (~anchor_mask) & cand_fine_mask
+
+        # Build per-token causal mask for softmax normalization
+        q_pos = q_offset + torch.arange(n_q, device=q.device)
+        tok_max_blk = torch.clamp(q_pos // blk_sz, max=m_kv - 1)
+        j_idx = torch.arange(m_kv, device=q.device).view(1, 1, 1, m_kv)
+        tok_causal = j_idx <= tok_max_blk.view(1, 1, n_q, 1)  # [1, 1, N_q, M_kv]
+
+        pad_q = m_q * qb - n_q
+        tok_valid = (torch.arange(m_q * qb, device=q.device) < n_q).view(1, 1, m_q, qb, 1).to(acc)
+        tile_denom = tok_valid.sum(dim=3).clamp_min(1.0)  # [1, 1, M_q, 1]
+
+        def _pool_tok_probs_to_tiles(tok_probs: torch.Tensor) -> torch.Tensor:
+            # tok_probs: [B, H_kv, N_q, M_kv]
+            if pad_q > 0:
+                tok_probs = F.pad(tok_probs, (0, 0, 0, pad_q), value=0.0)
+            return (tok_probs.view(bsz, h_kv, m_q, qb, m_kv) * tok_valid).sum(dim=3) / tile_denom
+
+        if self.config.router_type in ("envelope", "hybrid_cmp"):
+            # Envelope branch: [B, H_q, N_q, M_kv] -> max over G -> softmax over causal j
+            z_env = envelope_block_scores(q, k_min, k_max, sm_scale=sm_scale)
+            z_env = z_env.view(bsz, h_kv, g, n_q, m_kv).amax(dim=2)
+            z_env = z_env.masked_fill(~tok_causal, float("-inf"))
+            env_probs = torch.softmax(z_env, dim=-1)
+            env_mass = _pool_tok_probs_to_tiles(env_probs)
+
+            if self.config.router_type == "envelope" or k_cmp is None:
+                block_scores = env_mass
+            else:
+                z_cmp = (
+                    torch.einsum(
+                        "bnhgd,bmhd->bhgnm",
+                        q.to(acc).view(bsz, n_q, h_kv, g, d),
+                        k_cmp.to(acc),
+                    )
+                    * sm_scale
+                )  # [B, H_kv, G, N_q, M_kv]
+                z_cmp = z_cmp.masked_fill(~tok_causal.unsqueeze(2), float("-inf"))
+                cmp_probs = torch.softmax(z_cmp, dim=-1).mean(dim=2)  # [B, H_kv, N_q, M_kv]
+                cmp_mass = _pool_tok_probs_to_tiles(cmp_probs)
+                lam = self.config.envelope_lambda
+                block_scores = (1.0 - lam) * cmp_mass + lam * env_mass
+        else:
+            # DeepSeek-V3.2 style Lightning Indexer
+            assert self.lightning_indexer is not None
+            q_kv = q.view(bsz, n_q, h_kv, g, d).mean(dim=3)  # [B, N_q, H_kv, D]
+            if pad_q > 0:
+                q_kv = F.pad(q_kv, (0, 0, 0, 0, 0, pad_q), value=0.0)
+            q_tile = (q_kv.to(acc).view(bsz, m_q, qb, h_kv, d) * tok_valid.view(1, m_q, qb, 1, 1)).sum(
+                dim=2
+            ) / tile_denom.view(1, m_q, 1, 1)
+            k_desc = (0.5 * (k_min.to(acc) + k_max.to(acc))).to(q.dtype)
+            raw_scores = self.lightning_indexer(q_tile.to(q.dtype), k_desc)
+            raw_scores = raw_scores.masked_fill(~causal_mask, float("-inf"))
+            block_scores = torch.softmax(raw_scores, dim=-1)
+
+        # Select far blocks from far_cand_mask
+        if duo_head_mask is not None:
+            far_cand_mask = far_cand_mask & duo_head_mask.to(q.device).view(1, h_kv, 1, 1)
+
+        far_scores = block_scores.masked_fill(~far_cand_mask, float("-inf"))
+        selected_mask = (anchor_mask & causal_mask).expand(bsz, h_kv, m_q, m_kv).clone()
+
+        if self.config.k_max > 0 and far_cand_mask.any():
+            if self.config.selection_mode == "topk":
+                k_sel = min(self.config.k_max, m_kv)
+                top_vals, top_idx = far_scores.topk(k_sel, dim=-1)
+                valid_sel = torch.isfinite(top_vals)
+                safe_idx = torch.where(valid_sel, top_idx, m_kv)
+                far_sel = torch.zeros(
+                    (bsz, h_kv, m_q, m_kv + 1), device=q.device, dtype=torch.bool
+                )
+                far_sel.scatter_(-1, safe_idx, valid_sel)
+                selected_mask = selected_mask | far_sel[..., :m_kv]
+            else:
+                # Dynamic tau-nucleus selection clamped to [k_min, k_max]
+                has_far = far_cand_mask.any(dim=-1, keepdim=True)
+                safe_scores = torch.where(has_far, far_scores, 0.0)
+                p_far = torch.softmax(safe_scores, dim=-1)
+                p_far = torch.where(far_cand_mask, p_far, 0.0)
+                sorted_p, sorted_idx = p_far.sort(dim=-1, descending=True)
+                cum_before = torch.cumsum(sorted_p, dim=-1) - sorted_p
+                rank = torch.arange(m_kv, device=q.device).view(1, 1, 1, m_kv)
+                avail_cnt = far_cand_mask.sum(dim=-1, keepdim=True)
+                k_min_eff = torch.minimum(
+                    torch.full_like(avail_cnt, self.config.k_min), avail_cnt
+                )
+                k_max_eff = torch.minimum(
+                    torch.full_like(avail_cnt, self.config.k_max), avail_cnt
+                )
+                keep_sorted = (
+                    ((cum_before < self.config.nucleus_tau) | (rank < k_min_eff))
+                    & (rank < k_max_eff)
+                    & (rank < avail_cnt)
+                )
+                far_sel = torch.zeros_like(selected_mask)
+                far_sel.scatter_(-1, sorted_idx, keep_sorted)
+                selected_mask = selected_mask | far_sel
+
+        # Union + deduplicate + ascending sort + -1 sentinel pad
+        q_span_blks = max(1, math.ceil(qb / blk_sz) + 1)
+        k_tot = min(
+            m_kv,
+            self.config.n_sink_blocks
+            + self.config.n_window_blocks
+            + q_span_blks
+            + self.config.k_max,
+        )
+        block_ids = torch.arange(m_kv, device=q.device).view(1, 1, 1, m_kv)
+        sort_keys = torch.where(selected_mask, block_ids, m_kv)
+        sorted_vals = sort_keys.topk(k_tot, dim=-1, largest=False).values
+        block_indices = torch.where(sorted_vals < m_kv, sorted_vals, -1).to(torch.int32)
+
+        return RouterOutput(
+            block_indices=block_indices,
+            block_scores=block_scores.to(q.dtype),
+            k_min=k_min,
+            k_max=k_max,
+            k_cmp=k_cmp,
+            v_cmp=v_cmp,
+        )

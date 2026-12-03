@@ -1,0 +1,24 @@
+base_model_id: "Qwen/Qwen3-8B"
+num_hidden_layers: 36
+num_attention_heads: 32
+num_key_value_heads: 8
+head_dim: 128
+qk_norm: true
+
+block_size: 64
+superblock_size: 4096
+n_sink_blocks: 1
+n_window_blocks: 8
+k_min: 16
+k_max: 128
+selection_mode: "topk"
+nucleus_tau: 0.95
+router_type: "hybrid_cmp"
+envelope_lambda: 0.5
+fusion_mode: "gated_tripath"
+
+enable_duo_attention: true
+kv_dtype: "fp8"
+kv_backend: "auto"
+gpu_hot_blocks_per_head: 512
+max_context_length: 4194304
