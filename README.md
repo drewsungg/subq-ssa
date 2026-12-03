@@ -34,7 +34,7 @@ pytest -v -s tests/test_m0_env.py
 | **M0** | Repo scaffold, WSL2/Spark/CUDA env, `SSAConfig`, Triton smoke test | **Done** |
 | **M1** | Pure PyTorch reference SSA (`seq_len=512`, `fp64` `gradcheck`) | **Done** |
 | **M2** | Triton forward & hierarchical routing kernels (prefill + GQA decode) | **Done** |
-| **M3** | Triton split atomic-free backward (`dQ`, inverted-CSR `dK/dV`) & autograd | Pending |
+| **M3** | Triton split atomic-free backward (`dQ`, inverted-CSR `dK/dV`) & autograd | **Done** |
 | **M4** | FP8 KIVI-aligned quant & 3-tier paged KV cache (1M–4M stress test) | Pending |
 | **M5** | YaRN RoPE + HF `Qwen3-8B` attention patch | Pending |
 | **M6** | Stage-1 KL router distillation, curriculum training, RULER & FA2/FA3 bench | Pending |
