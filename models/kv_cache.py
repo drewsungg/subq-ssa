@@ -108,6 +108,21 @@ class SSAKVCache:
         self.num_ret_heads = ret_idx
         self.num_stream_heads = stream_idx
 
+        self._ret_head_map_list: list[list[int]] = self.ret_head_map.tolist()
+        self._slot_base_list: list[list[list[int]]] = []
+        self._layer_ret_range: list[tuple[int, int] | None] = []
+        for l_idx in range(self.num_layers):
+            row = self._ret_head_map_list[l_idx]
+            r0 = row[0]
+            if r0 >= 0 and row == list(range(r0, r0 + self.h_kv)):
+                self._layer_ret_range.append((r0, r0 + self.h_kv))
+            else:
+                self._layer_ret_range.append(None)
+
+        self._is_direct_ret_map: bool = (
+            self.backend == "unified_zero_copy" and self.c_ret == self.max_blks
+        )
+
         # Assign contiguous GPU slot ranges per (layer, batch, h_kv)
         self._slot_base = torch.empty(
             (self.num_layers, self.batch_size, self.h_kv), dtype=torch.int32
@@ -122,16 +137,21 @@ class SSAKVCache:
             for b_idx in range(self.batch_size):
                 h_lists: list[list[int]] = []
                 for h_idx in range(self.h_kv):
-                    is_ret = self.ret_head_map[l_idx, h_idx].item() >= 0
+                    is_ret = self._ret_head_map_list[l_idx][h_idx] >= 0
                     cap = self.c_ret if is_ret else self.c_stream
                     self._slot_base[l_idx, b_idx, h_idx] = cursor
                     self._slot_cap[l_idx, b_idx, h_idx] = cap
-                    # Stack: pop() returns lowest slot first
-                    h_lists.append(list(range(cursor + cap - 1, cursor - 1, -1)))
+                    # Stack: pop() returns lowest slot first (skip allocating Python lists on direct map)
+                    if not self._is_direct_ret_map:
+                        h_lists.append(list(range(cursor + cap - 1, cursor - 1, -1)))
+                    else:
+                        h_lists.append([])
                     cursor += cap
                 b_lists.append(h_lists)
             self._free_slots.append(b_lists)
         self.total_gpu_slots = cursor
+        self._slot_base_list = self._slot_base.tolist()
+        self._slot_base_gpu = self._slot_base.to(device=self.device, dtype=torch.int32)
 
         # Tier 1: GPU Hot Pool
         pool_dtype = torch.float8_e4m3fn if self.is_fp8 else torch.bfloat16
@@ -249,14 +269,21 @@ class SSAKVCache:
             device=self.device,
             dtype=torch.int32,
         )
+        self._host_block_table: torch.Tensor | None = (
+            None
+            if self._is_direct_ret_map
+            else torch.full((r_alloc, self.batch_size, self.max_blks), -2, dtype=torch.int32)
+        )
         self.block_utility = torch.zeros(
             (r_alloc, self.batch_size, self.max_blks),
             device=self.device,
             dtype=torch.float32,
         )
-        self._resident_blocks: dict[tuple[int, int], set[int]] = {
-            (r, b): set() for r in range(self.num_ret_heads) for b in range(self.batch_size)
-        }
+        self._resident_blocks: dict[tuple[int, int], set[int]] = (
+            {}
+            if self._is_direct_ret_map
+            else {(r, b): set() for r in range(self.num_ret_heads) for b in range(self.batch_size)}
+        )
         self._seq_lens = [0] * self.num_layers
 
         # Tier 3: Cold store on pinned CPU RAM (offload_lossless only)
@@ -380,8 +407,12 @@ class SSAKVCache:
                 self.cpu_block_table[ret_id, b_idx, ev_blk] = cpu_slot
                 self.stats["offloads"] += 1
             self.gpu_block_table[ret_id, b_idx, ev_blk] = -1
+            if self._host_block_table is not None:
+                self._host_block_table[ret_id, b_idx, ev_blk] = -1
         else:
             self.gpu_block_table[ret_id, b_idx, ev_blk] = -2
+            if self._host_block_table is not None:
+                self._host_block_table[ret_id, b_idx, ev_blk] = -2
             self.stats["evictions"] += 1
 
         return ev_slot
@@ -395,7 +426,10 @@ class SSAKVCache:
         blk_idx: int,
         protected: set[int],
     ) -> int:
-        existing = int(self.gpu_block_table[ret_id, b_idx, blk_idx].item())
+        if self._host_block_table is not None:
+            existing = int(self._host_block_table[ret_id, b_idx, blk_idx].item())
+        else:
+            existing = int(self.gpu_block_table[ret_id, b_idx, blk_idx].item())
         if existing >= 0:
             return existing
         free_list = self._free_slots[l_idx][b_idx][h_idx]
@@ -404,6 +438,8 @@ class SSAKVCache:
         else:
             slot = self._evict_one_ret_block(l_idx, b_idx, h_idx, ret_id, protected)
         self.gpu_block_table[ret_id, b_idx, blk_idx] = slot
+        if self._host_block_table is not None:
+            self._host_block_table[ret_id, b_idx, blk_idx] = slot
         self._resident_blocks[(ret_id, b_idx)].add(blk_idx)
         self.stats["allocs"] += 1
         return slot
@@ -455,41 +491,62 @@ class SSAKVCache:
         # Build per-touched-block tensors from lossless tail buffer + k_new/v_new
         touched_blks = list(range(first_blk, last_blk + 1))
         m_touch = len(touched_blks)
-        blk_k_list: list[torch.Tensor] = []
-        blk_v_list: list[torch.Tensor] = []
+        if old_len % self.block_size == 0 and new_len % self.block_size == 0:
+            touched_k = (
+                k_bf.view(bsz, m_touch, self.block_size, h_kv, d)
+                .permute(0, 3, 1, 2, 4)
+                .contiguous()
+            )
+            touched_v = (
+                v_bf.view(bsz, m_touch, self.block_size, h_kv, d)
+                .permute(0, 3, 1, 2, 4)
+                .contiguous()
+            )
+        elif t_new == 1:
+            loc = old_len - first_blk * self.block_size
+            self.tail_k_buf[layer_idx, :, :, loc : loc + 1, :] = k_bf.permute(0, 2, 1, 3)
+            self.tail_v_buf[layer_idx, :, :, loc : loc + 1, :] = v_bf.permute(0, 2, 1, 3)
+            if loc == 0 and self.block_size > 1:
+                self.tail_k_buf[layer_idx, :, :, 1:, :] = 0.0
+                self.tail_v_buf[layer_idx, :, :, 1:, :] = 0.0
+            touched_k = self.tail_k_buf[layer_idx].unsqueeze(2)
+            touched_v = self.tail_v_buf[layer_idx].unsqueeze(2)
+        else:
+            blk_k_list: list[torch.Tensor] = []
+            blk_v_list: list[torch.Tensor] = []
 
-        for blk_idx in touched_blks:
-            blk_start = blk_idx * self.block_size
-            blk_end = blk_start + self.block_size
-            ov_start = max(old_len, blk_start)
-            ov_end = min(new_len, blk_end)
-            loc_start = ov_start - blk_start
-            loc_end = ov_end - blk_start
-            src_start = ov_start - old_len
-            src_end = ov_end - old_len
+            for blk_idx in touched_blks:
+                blk_start = blk_idx * self.block_size
+                blk_end = blk_start + self.block_size
+                ov_start = max(old_len, blk_start)
+                ov_end = min(new_len, blk_end)
+                loc_start = ov_start - blk_start
+                loc_end = ov_end - blk_start
+                src_start = ov_start - old_len
+                src_end = ov_end - old_len
 
-            if loc_start > 0 or loc_end < self.block_size:
-                # Partial block: update lossless tail_buf so future appends don't re-quantize FP8
-                self.tail_k_buf[layer_idx, :, :, loc_start:loc_end, :] = k_bf[
-                    :, src_start:src_end
-                ].permute(0, 2, 1, 3)
-                self.tail_v_buf[layer_idx, :, :, loc_start:loc_end, :] = v_bf[
-                    :, src_start:src_end
-                ].permute(0, 2, 1, 3)
-                # Mask unused tail positions to zero for clean storage
-                if loc_end < self.block_size and blk_idx == last_blk:
-                    self.tail_k_buf[layer_idx, :, :, loc_end:, :] = 0.0
-                    self.tail_v_buf[layer_idx, :, :, loc_end:, :] = 0.0
-                blk_k_list.append(self.tail_k_buf[layer_idx].clone())
-                blk_v_list.append(self.tail_v_buf[layer_idx].clone())
-            else:
-                # Full newly written block: copy directly without touching tail_buf
-                blk_k_list.append(k_bf[:, src_start:src_end].permute(0, 2, 1, 3))
-                blk_v_list.append(v_bf[:, src_start:src_end].permute(0, 2, 1, 3))
+                if loc_start > 0 or loc_end < self.block_size:
+                    # Partial block: update lossless tail_buf so future appends don't re-quantize FP8
+                    self.tail_k_buf[layer_idx, :, :, loc_start:loc_end, :] = k_bf[
+                        :, src_start:src_end
+                    ].permute(0, 2, 1, 3)
+                    self.tail_v_buf[layer_idx, :, :, loc_start:loc_end, :] = v_bf[
+                        :, src_start:src_end
+                    ].permute(0, 2, 1, 3)
+                    # Mask unused tail positions to zero for clean storage
+                    if loc_end < self.block_size and blk_idx == last_blk:
+                        self.tail_k_buf[layer_idx, :, :, loc_end:, :] = 0.0
+                        self.tail_v_buf[layer_idx, :, :, loc_end:, :] = 0.0
+                    blk_k_list.append(self.tail_k_buf[layer_idx].clone())
+                    blk_v_list.append(self.tail_v_buf[layer_idx].clone())
+                else:
+                    # Full newly written block: copy directly without touching tail_buf
+                    blk_k_list.append(k_bf[:, src_start:src_end].permute(0, 2, 1, 3))
+                    blk_v_list.append(v_bf[:, src_start:src_end].permute(0, 2, 1, 3))
 
-        # [B, H_kv, m_touch, block_size, D]
-        touched_k = torch.stack(blk_k_list, dim=2)
-        touched_v = torch.stack(blk_v_list, dim=2)
+            # [B, H_kv, m_touch, block_size, D]
+            touched_k = torch.stack(blk_k_list, dim=2)
+            touched_v = torch.stack(blk_v_list, dim=2)
 
         # Pre-quantize all touched blocks in one batched Triton call, then store
         # block-by-block so any eviction during large chunked prefill offloads
@@ -516,97 +573,185 @@ class SSAKVCache:
             q_ks = None
             q_vs = None
 
-        for b_idx in range(self.batch_size):
-            for h_idx in range(self.h_kv):
-                ret_id = int(self.ret_head_map[layer_idx, h_idx].item())
-                base = int(self._slot_base[layer_idx, b_idx, h_idx].item())
-                for idx_pos, blk_idx in enumerate(touched_blks):
-                    if ret_id >= 0:
-                        slot = self._alloc_ret_slot(
-                            layer_idx, b_idx, h_idx, ret_id, blk_idx, protected
-                        )
-                    else:
-                        slot = base + (blk_idx % self.c_stream)
-                    self.k_pool[slot].copy_(q_k[b_idx, h_idx, idx_pos])
-                    self.v_pool[slot].copy_(q_v[b_idx, h_idx, idx_pos])
-                    if self.is_fp8:
-                        assert (
-                            self.k_scales is not None
-                            and self.v_scales is not None
-                            and q_ks is not None
-                            and q_vs is not None
-                        )
-                        self.k_scales[slot].copy_(q_ks[b_idx, h_idx, idx_pos])
-                        self.v_scales[slot].copy_(q_vs[b_idx, h_idx, idx_pos])
+        ret_range = self._layer_ret_range[layer_idx]
+        if self._is_direct_ret_map and ret_range is not None:
+            r0, r1 = ret_range
+            blk_arange = torch.arange(first_blk, last_blk + 1, device=self.device, dtype=torch.int64)
+            slot_ids = (
+                self._slot_base_gpu[layer_idx].to(torch.int64).unsqueeze(-1)
+                + blk_arange.view(1, 1, m_touch)
+            ).reshape(-1)
+            self.k_pool[slot_ids] = q_k.reshape(-1, self.block_size, self.head_dim)
+            self.v_pool[slot_ids] = q_v.reshape(-1, self.block_size, self.head_dim)
+            if self.is_fp8:
+                assert (
+                    self.k_scales is not None
+                    and self.v_scales is not None
+                    and q_ks is not None
+                    and q_vs is not None
+                )
+                self.k_scales[slot_ids] = q_ks.reshape(-1, self.head_dim)
+                self.v_scales[slot_ids] = q_vs.reshape(-1, self.block_size)
+            self.gpu_block_table[r0:r1, :, first_blk : last_blk + 1] = (
+                self._slot_base_gpu[layer_idx].transpose(0, 1).unsqueeze(-1)
+                + blk_arange.to(torch.int32).view(1, 1, m_touch)
+            )
+            self.stats["allocs"] += (
+                self.batch_size * self.h_kv * max(0, (last_blk + 1) - math.ceil(old_len / self.block_size))
+            )
+        else:
+            for b_idx in range(self.batch_size):
+                for h_idx in range(self.h_kv):
+                    ret_id = self._ret_head_map_list[layer_idx][h_idx]
+                    base = self._slot_base_list[layer_idx][b_idx][h_idx]
+                    for idx_pos, blk_idx in enumerate(touched_blks):
+                        if ret_id >= 0:
+                            slot = self._alloc_ret_slot(
+                                layer_idx, b_idx, h_idx, ret_id, blk_idx, protected
+                            )
+                        else:
+                            slot = base + (blk_idx % self.c_stream)
+                        self.k_pool[slot].copy_(q_k[b_idx, h_idx, idx_pos])
+                        self.v_pool[slot].copy_(q_v[b_idx, h_idx, idx_pos])
+                        if self.is_fp8:
+                            assert (
+                                self.k_scales is not None
+                                and self.v_scales is not None
+                                and q_ks is not None
+                                and q_vs is not None
+                            )
+                            self.k_scales[slot].copy_(q_ks[b_idx, h_idx, idx_pos])
+                            self.v_scales[slot].copy_(q_vs[b_idx, h_idx, idx_pos])
 
         # Update Tier-2 2-level routing index & optional landmarks for Retrieval Heads
-        for h_idx in range(self.h_kv):
-            ret_id = int(self.ret_head_map[layer_idx, h_idx].item())
-            if ret_id < 0:
-                continue
-            hk = touched_k[:, h_idx]  # [B, m_touch, block_size, D]
-            hv = touched_v[:, h_idx]
-            # Mask valid tokens in last partial block for exact min/max/mean
-            last_valid = new_len - last_blk * self.block_size
+        last_valid = new_len - last_blk * self.block_size
+        if ret_range is not None:
+            r0, r1 = ret_range
             if last_valid < self.block_size:
                 tok_mask = torch.arange(self.block_size, device=self.device) < last_valid
-                hk_min_in = hk.clone()
-                hk_max_in = hk.clone()
-                hk_min_in[:, -1, ~tok_mask, :] = float("inf")
-                hk_max_in[:, -1, ~tok_mask, :] = float("-inf")
-                k_min_blk = hk_min_in.amin(dim=2)
-                k_max_blk = hk_max_in.amax(dim=2)
+                tk_min_in = touched_k.clone()
+                tk_max_in = touched_k.clone()
+                tk_min_in[:, :, -1, ~tok_mask, :] = float("inf")
+                tk_max_in[:, :, -1, ~tok_mask, :] = float("-inf")
+                k_min_all = tk_min_in.amin(dim=3).permute(1, 0, 2, 3)
+                k_max_all = tk_max_in.amax(dim=3).permute(1, 0, 2, 3)
             else:
-                k_min_blk = hk.amin(dim=2)
-                k_max_blk = hk.amax(dim=2)
+                k_min_all = touched_k.amin(dim=3).permute(1, 0, 2, 3)
+                k_max_all = touched_k.amax(dim=3).permute(1, 0, 2, 3)
 
-            blk_t = torch.tensor(touched_blks, device=self.device, dtype=torch.long)
             if self.is_fp8:
                 assert self.k_min_scale is not None and self.k_max_scale is not None
-                km_fp8, km_sc = quantize_tensor_per_block_fp8(k_min_blk)
-                kx_fp8, kx_sc = quantize_tensor_per_block_fp8(k_max_blk)
-                self.k_min[ret_id, :, blk_t] = km_fp8
-                self.k_max[ret_id, :, blk_t] = kx_fp8
-                self.k_min_scale[ret_id, :, blk_t] = km_sc
-                self.k_max_scale[ret_id, :, blk_t] = kx_sc
+                km_fp8, km_sc = quantize_tensor_per_block_fp8(k_min_all)
+                kx_fp8, kx_sc = quantize_tensor_per_block_fp8(k_max_all)
+                self.k_min[r0:r1, :, first_blk : last_blk + 1] = km_fp8
+                self.k_max[r0:r1, :, first_blk : last_blk + 1] = kx_fp8
+                self.k_min_scale[r0:r1, :, first_blk : last_blk + 1] = km_sc
+                self.k_max_scale[r0:r1, :, first_blk : last_blk + 1] = kx_sc
             else:
-                self.k_min[ret_id, :, blk_t] = k_min_blk
-                self.k_max[ret_id, :, blk_t] = k_max_blk
+                self.k_min[r0:r1, :, first_blk : last_blk + 1] = k_min_all
+                self.k_max[r0:r1, :, first_blk : last_blk + 1] = k_max_all
 
-            # Update Level-0 superblock envelopes monotonically
-            for idx_pos, blk_idx in enumerate(touched_blks):
-                sb = blk_idx // self.blocks_per_sb
-                self.k_min_0[ret_id, :, sb] = torch.minimum(
-                    self.k_min_0[ret_id, :, sb], k_min_blk[:, idx_pos]
+            sb_start = first_blk // self.blocks_per_sb
+            sb_end = last_blk // self.blocks_per_sb
+            for sb in range(sb_start, sb_end + 1):
+                b_lo = max(first_blk, sb * self.blocks_per_sb) - first_blk
+                b_hi = min(last_blk + 1, (sb + 1) * self.blocks_per_sb) - first_blk
+                self.k_min_0[r0:r1, :, sb] = torch.minimum(
+                    self.k_min_0[r0:r1, :, sb], k_min_all[:, :, b_lo:b_hi].amin(dim=2)
                 )
-                self.k_max_0[ret_id, :, sb] = torch.maximum(
-                    self.k_max_0[ret_id, :, sb], k_max_blk[:, idx_pos]
+                self.k_max_0[r0:r1, :, sb] = torch.maximum(
+                    self.k_max_0[r0:r1, :, sb], k_max_all[:, :, b_lo:b_hi].amax(dim=2)
                 )
 
             if self.allocate_landmarks:
                 assert self.k_cmp is not None and self.v_cmp is not None
                 if last_valid < self.block_size:
                     denoms = torch.full(
-                        (1, m_touch, 1), float(self.block_size), device=self.device, dtype=torch.float32
+                        (1, 1, m_touch, 1), float(self.block_size), device=self.device, dtype=torch.float32
                     )
-                    denoms[:, -1, :] = float(last_valid)
-                    k_mean = (hk.float().sum(dim=2) / denoms).to(torch.bfloat16)
-                    v_mean = (hv.float().sum(dim=2) / denoms).to(torch.bfloat16)
+                    denoms[:, :, -1, :] = float(last_valid)
+                    k_mean_all = (touched_k.float().sum(dim=3) / denoms).to(torch.bfloat16).permute(1, 0, 2, 3)
+                    v_mean_all = (touched_v.float().sum(dim=3) / denoms).to(torch.bfloat16).permute(1, 0, 2, 3)
                 else:
-                    k_mean = hk.mean(dim=2)
-                    v_mean = hv.mean(dim=2)
+                    k_mean_all = touched_k.mean(dim=3).permute(1, 0, 2, 3)
+                    v_mean_all = touched_v.mean(dim=3).permute(1, 0, 2, 3)
 
                 if self.is_fp8:
                     assert self.k_cmp_scale is not None and self.v_cmp_scale is not None
-                    kc_fp8, kc_sc = quantize_tensor_per_block_fp8(k_mean)
-                    vc_fp8, vc_sc = quantize_tensor_per_block_fp8(v_mean)
-                    self.k_cmp[ret_id, :, blk_t] = kc_fp8
-                    self.v_cmp[ret_id, :, blk_t] = vc_fp8
-                    self.k_cmp_scale[ret_id, :, blk_t] = kc_sc
-                    self.v_cmp_scale[ret_id, :, blk_t] = vc_sc
+                    kc_fp8, kc_sc = quantize_tensor_per_block_fp8(k_mean_all)
+                    vc_fp8, vc_sc = quantize_tensor_per_block_fp8(v_mean_all)
+                    self.k_cmp[r0:r1, :, first_blk : last_blk + 1] = kc_fp8
+                    self.v_cmp[r0:r1, :, first_blk : last_blk + 1] = vc_fp8
+                    self.k_cmp_scale[r0:r1, :, first_blk : last_blk + 1] = kc_sc
+                    self.v_cmp_scale[r0:r1, :, first_blk : last_blk + 1] = vc_sc
                 else:
-                    self.k_cmp[ret_id, :, blk_t] = k_mean
-                    self.v_cmp[ret_id, :, blk_t] = v_mean
+                    self.k_cmp[r0:r1, :, first_blk : last_blk + 1] = k_mean_all
+                    self.v_cmp[r0:r1, :, first_blk : last_blk + 1] = v_mean_all
+        else:
+            for h_idx in range(self.h_kv):
+                ret_id = self._ret_head_map_list[layer_idx][h_idx]
+                if ret_id < 0:
+                    continue
+                hk = touched_k[:, h_idx]  # [B, m_touch, block_size, D]
+                hv = touched_v[:, h_idx]
+                if last_valid < self.block_size:
+                    tok_mask = torch.arange(self.block_size, device=self.device) < last_valid
+                    hk_min_in = hk.clone()
+                    hk_max_in = hk.clone()
+                    hk_min_in[:, -1, ~tok_mask, :] = float("inf")
+                    hk_max_in[:, -1, ~tok_mask, :] = float("-inf")
+                    k_min_blk = hk_min_in.amin(dim=2)
+                    k_max_blk = hk_max_in.amax(dim=2)
+                else:
+                    k_min_blk = hk.amin(dim=2)
+                    k_max_blk = hk.amax(dim=2)
+
+                blk_t = torch.tensor(touched_blks, device=self.device, dtype=torch.long)
+                if self.is_fp8:
+                    assert self.k_min_scale is not None and self.k_max_scale is not None
+                    km_fp8, km_sc = quantize_tensor_per_block_fp8(k_min_blk)
+                    kx_fp8, kx_sc = quantize_tensor_per_block_fp8(k_max_blk)
+                    self.k_min[ret_id, :, blk_t] = km_fp8
+                    self.k_max[ret_id, :, blk_t] = kx_fp8
+                    self.k_min_scale[ret_id, :, blk_t] = km_sc
+                    self.k_max_scale[ret_id, :, blk_t] = kx_sc
+                else:
+                    self.k_min[ret_id, :, blk_t] = k_min_blk
+                    self.k_max[ret_id, :, blk_t] = k_max_blk
+
+                for idx_pos, blk_idx in enumerate(touched_blks):
+                    sb = blk_idx // self.blocks_per_sb
+                    self.k_min_0[ret_id, :, sb] = torch.minimum(
+                        self.k_min_0[ret_id, :, sb], k_min_blk[:, idx_pos]
+                    )
+                    self.k_max_0[ret_id, :, sb] = torch.maximum(
+                        self.k_max_0[ret_id, :, sb], k_max_blk[:, idx_pos]
+                    )
+
+                if self.allocate_landmarks:
+                    assert self.k_cmp is not None and self.v_cmp is not None
+                    if last_valid < self.block_size:
+                        denoms = torch.full(
+                            (1, m_touch, 1), float(self.block_size), device=self.device, dtype=torch.float32
+                        )
+                        denoms[:, -1, :] = float(last_valid)
+                        k_mean = (hk.float().sum(dim=2) / denoms).to(torch.bfloat16)
+                        v_mean = (hv.float().sum(dim=2) / denoms).to(torch.bfloat16)
+                    else:
+                        k_mean = hk.mean(dim=2)
+                        v_mean = hv.mean(dim=2)
+
+                    if self.is_fp8:
+                        assert self.k_cmp_scale is not None and self.v_cmp_scale is not None
+                        kc_fp8, kc_sc = quantize_tensor_per_block_fp8(k_mean)
+                        vc_fp8, vc_sc = quantize_tensor_per_block_fp8(v_mean)
+                        self.k_cmp[ret_id, :, blk_t] = kc_fp8
+                        self.v_cmp[ret_id, :, blk_t] = vc_fp8
+                        self.k_cmp_scale[ret_id, :, blk_t] = kc_sc
+                        self.v_cmp_scale[ret_id, :, blk_t] = vc_sc
+                    else:
+                        self.k_cmp[ret_id, :, blk_t] = k_mean
+                        self.v_cmp[ret_id, :, blk_t] = v_mean
 
         self._seq_lens[layer_idx] = new_len
 
@@ -620,8 +765,14 @@ class SSAKVCache:
         m_cur = self.num_blocks(layer_idx)
         if m_cur == 0:
             return
+        ret_range = self._layer_ret_range[layer_idx]
+        if ret_range is not None and block_scores is not None:
+            r0, r1 = ret_range
+            self.block_utility[r0:r1, :, :m_cur].mul_(self.utility_decay)
+            self.block_utility[r0:r1, :, :m_cur].add_(block_scores.float().sum(dim=2).transpose(0, 1))
+            return
         for h_idx in range(self.h_kv):
-            ret_id = int(self.ret_head_map[layer_idx, h_idx].item())
+            ret_id = self._ret_head_map_list[layer_idx][h_idx]
             if ret_id < 0:
                 continue
             self.block_utility[ret_id, :, :m_cur] *= self.utility_decay
@@ -640,16 +791,36 @@ class SSAKVCache:
     def get_envelopes(self, layer_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Return dequantized [B, M_cur, H_kv, D] (k_min, k_max) for routing."""
         m_cur = self.num_blocks(layer_idx)
+        if m_cur == 0:
+            z = torch.zeros(
+                (self.batch_size, 0, self.h_kv, self.head_dim),
+                device=self.device,
+                dtype=torch.bfloat16,
+            )
+            return z, z.clone()
+        ret_range = self._layer_ret_range[layer_idx]
+        if ret_range is not None:
+            r0, r1 = ret_range
+            if self.is_fp8:
+                assert self.k_min_scale is not None and self.k_max_scale is not None
+                km = dequantize_tensor_per_block_fp8(
+                    self.k_min[r0:r1, :, :m_cur], self.k_min_scale[r0:r1, :, :m_cur]
+                )
+                kx = dequantize_tensor_per_block_fp8(
+                    self.k_max[r0:r1, :, :m_cur], self.k_max_scale[r0:r1, :, :m_cur]
+                )
+            else:
+                km = self.k_min[r0:r1, :, :m_cur]
+                kx = self.k_max[r0:r1, :, :m_cur]
+            return km.permute(1, 2, 0, 3), kx.permute(1, 2, 0, 3)
         k_min_out = torch.zeros(
             (self.batch_size, m_cur, self.h_kv, self.head_dim),
             device=self.device,
             dtype=torch.bfloat16,
         )
         k_max_out = torch.zeros_like(k_min_out)
-        if m_cur == 0:
-            return k_min_out, k_max_out
         for h_idx in range(self.h_kv):
-            ret_id = int(self.ret_head_map[layer_idx, h_idx].item())
+            ret_id = self._ret_head_map_list[layer_idx][h_idx]
             if ret_id < 0:
                 continue
             if self.is_fp8:
@@ -672,6 +843,22 @@ class SSAKVCache:
     ) -> torch.Tensor:
         """Map logical block IDs [B, H_kv, M_q, K_tot] to physical GPU slots (reloading CPU misses)."""
         m_cur = self.num_blocks(layer_idx)
+        ret_range = self._layer_ret_range[layer_idx]
+        if self._is_direct_ret_map and ret_range is not None:
+            base = self._slot_base_gpu[layer_idx].view(self.batch_size, self.h_kv, 1, 1)
+            return torch.where(logical_block_indices >= 0, base + logical_block_indices, -1).to(
+                torch.int32
+            )
+        if self.backend != "offload_lossless" and ret_range is not None:
+            r0, r1 = ret_range
+            valid_mask = logical_block_indices >= 0
+            safe_req = logical_block_indices.clamp(0, max(0, m_cur - 1)).long()
+            tbl = self.gpu_block_table[r0:r1].transpose(0, 1)
+            mapped = tbl.gather(
+                2, safe_req.reshape(self.batch_size, self.h_kv, -1)
+            ).view_as(logical_block_indices)
+            return torch.where(valid_mask & (mapped >= 0), mapped, -1).to(torch.int32)
+
         pinned = self._pinned_blocks(m_cur)
         slots = torch.full_like(logical_block_indices, -1, dtype=torch.int32)
         did_reload = False
@@ -682,10 +869,10 @@ class SSAKVCache:
                 valid_mask = req >= 0
                 if not valid_mask.any():
                     continue
-                ret_id = int(self.ret_head_map[layer_idx, h_idx].item())
+                ret_id = self._ret_head_map_list[layer_idx][h_idx]
                 if ret_id < 0:
                     # Streaming Head: O(1) ring lookup
-                    base = int(self._slot_base[layer_idx, b_idx, h_idx].item())
+                    base = self._slot_base_list[layer_idx][b_idx][h_idx]
                     min_stream = max(0, m_cur - self.c_stream)
                     in_ring = valid_mask & ((req < self.config.n_sink_blocks) | (req >= min_stream))
                     mapped = torch.where(

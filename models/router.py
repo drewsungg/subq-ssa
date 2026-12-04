@@ -83,8 +83,8 @@ def compute_superblock_envelopes(
         k_min_pad = k_min
         k_max_pad = k_max
 
-    k_min_0 = k_min_pad.view(bsz, m_0, blocks_per_superblock, h_kv, d).amin(dim=2)
-    k_max_0 = k_max_pad.view(bsz, m_0, blocks_per_superblock, h_kv, d).amax(dim=2)
+    k_min_0 = k_min_pad.reshape(bsz, m_0, blocks_per_superblock, h_kv, d).amin(dim=2)
+    k_max_0 = k_max_pad.reshape(bsz, m_0, blocks_per_superblock, h_kv, d).amax(dim=2)
     return k_min_0, k_max_0
 
 
@@ -537,7 +537,7 @@ class HierarchicalBlockRouter(nn.Module):
         far_scores = block_scores.masked_fill(~far_cand_mask, float("-inf"))
         selected_mask = (anchor_mask & causal_mask).expand(bsz, h_kv, m_q, m_kv).clone()
 
-        if self.config.k_max > 0 and far_cand_mask.any():
+        if self.config.k_max > 0:
             if self.config.selection_mode == "topk":
                 k_sel = min(self.config.k_max, m_kv)
                 top_vals, top_idx = far_scores.topk(k_sel, dim=-1)
