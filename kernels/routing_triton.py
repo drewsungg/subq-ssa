@@ -145,8 +145,8 @@ def _envelope_scores_kernel(
         + offs_d[None, :] * stride_qd
     )
     q_tile = tl.load(q_ptrs, mask=mask_m[:, None] & mask_d[None, :], other=0.0)
-    q_pos = tl.maximum(q_tile, 0.0)
-    q_neg = tl.minimum(q_tile, 0.0)
+    q_pos = tl.maximum(q_tile, 0.0).to(q_tile.dtype)
+    q_neg = tl.minimum(q_tile, 0.0).to(q_tile.dtype)
 
     k_base_off = b_idx * stride_kb + h_kv * stride_kh
     k_ptrs_off = offs_k[:, None] * stride_km + offs_d[None, :] * stride_kd
