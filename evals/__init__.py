@@ -1,1 +1,24 @@
-"""Long-context evaluation harnesses (RULER/NIAH, perplexity, kernel benchmarks)."""
+"""Evaluation & benchmarking suite for Open-SSA."""
+
+from evals.bench_kernels import (
+    benchmark_ssa_vs_sdpa,
+    theoretical_attention_flops_ratio,
+    write_benchmark_reports,
+)
+from evals.perplexity import compare_dense_vs_ssa_perplexity, evaluate_perplexity
+from evals.ruler_niah import (
+    chunked_prefill_and_greedy_decode,
+    evaluate_ruler_hf,
+    evaluate_ruler_synthetic,
+)
+
+__all__ = [
+    "benchmark_ssa_vs_sdpa",
+    "chunked_prefill_and_greedy_decode",
+    "compare_dense_vs_ssa_perplexity",
+    "evaluate_perplexity",
+    "evaluate_ruler_hf",
+    "evaluate_ruler_synthetic",
+    "theoretical_attention_flops_ratio",
+    "write_benchmark_reports",
+]

@@ -96,6 +96,13 @@ class SSAAttention(nn.Module):
         self.register_buffer("duo_head_mask", None, persistent=False)
         self.store_router_output = False
         self.last_router_output: RouterOutput | None = None
+        self.store_teacher_qk = False
+        self.last_teacher_qk: tuple[torch.Tensor, torch.Tensor] | None = None
+
+    def clear_cached_diagnostics(self) -> None:
+        """Release cached router outputs and teacher Q/K tensors to avoid graph retention."""
+        self.last_router_output = None
+        self.last_teacher_qk = None
 
     def _run_sparse(
         self,
@@ -166,6 +173,8 @@ class SSAAttention(nn.Module):
         q = q_hf.transpose(1, 2).contiguous()
         k = k_hf.transpose(1, 2).contiguous()
         v = v.contiguous()
+        if self.store_teacher_qk:
+            self.last_teacher_qk = (q.detach(), k.detach())
 
         active_cache = cache if cache is not None else past_key_values
         blk_sz = self.ssa_config.block_size

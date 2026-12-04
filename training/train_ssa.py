@@ -1,0 +1,348 @@
+"""Two-stage SSA training pipeline: Stage-1 KL router distillation & Stage-2 sparse adaptation."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from collections.abc import Iterable
+from itertools import cycle
+from pathlib import Path
+from typing import Any
+
+import torch
+import torch.nn as nn
+from torch.utils.data import DataLoader
+
+from models.config import SSAConfig
+from models.hf_patch import patch_hf_model_with_ssa
+from training.curriculum import ProgressiveLengthCurriculum
+from training.dataset import SyntheticNeedleDataset
+from training.losses import (
+    compute_ssa_training_loss,
+    compute_teacher_block_mass,
+    freeze_backbone_for_router_distillation,
+    get_ssa_attention_modules,
+    router_kl_distillation_loss,
+    unfreeze_model_for_sparse_adapt,
+)
+
+
+def _resolve_device(model: nn.Module, device: torch.device | str | None) -> torch.device:
+    if device is not None:
+        return torch.device(device)
+    ref = next(model.parameters(), None)
+    return ref.device if ref is not None else torch.device("cpu")
+
+
+def _extract_batch(
+    batch: dict[str, torch.Tensor] | tuple[torch.Tensor, torch.Tensor] | torch.Tensor,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if isinstance(batch, dict):
+        input_ids = batch["input_ids"].to(device=device, dtype=torch.long)
+        labels = batch.get("labels", input_ids).to(device=device, dtype=torch.long)
+        return input_ids, labels
+    if isinstance(batch, (tuple, list)):
+        input_ids = batch[0].to(device=device, dtype=torch.long)
+        labels = batch[1].to(device=device, dtype=torch.long)
+        return input_ids, labels
+    input_ids = batch.to(device=device, dtype=torch.long)
+    return input_ids, input_ids
+
+
+def _track_vram_start(device: torch.device) -> int:
+    if device.type != "cuda":
+        return 0
+    torch.cuda.synchronize(device)
+    start = int(torch.cuda.memory_allocated(device))
+    torch.cuda.reset_peak_memory_stats(device)
+    return start
+
+
+def _track_vram_end(device: torch.device, start_bytes: int) -> int:
+    if device.type != "cuda":
+        return 0
+    torch.cuda.synchronize(device)
+    return max(0, int(torch.cuda.max_memory_allocated(device)) - start_bytes)
+
+
+def _compute_layer_kl_losses(
+    ssa_modules: list[Any],
+    q_chunk_tokens: int,
+) -> list[torch.Tensor]:
+    losses: list[torch.Tensor] = []
+    for attn in ssa_modules:
+        rout = attn.last_router_output
+        qk = attn.last_teacher_qk
+        if rout is None or qk is None:
+            continue
+        q_t, k_t = qk
+        qb = 1 if q_t.shape[1] == 1 else attn.ssa_config.block_size
+        teacher_mass = compute_teacher_block_mass(
+            q_t,
+            k_t,
+            block_size=attn.ssa_config.block_size,
+            q_block_size=qb,
+            sm_scale=attn.scaling,
+            causal=True,
+            q_chunk_tokens=q_chunk_tokens,
+        )
+        losses.append(router_kl_distillation_loss(rout.block_scores, teacher_mass))
+    return losses
+
+
+def train_stage1_router_distillation(
+    model: nn.Module,
+    dataloader: Iterable[Any],
+    *,
+    num_steps: int,
+    lr: float = 1e-3,
+    weight_decay: float = 0.0,
+    max_grad_norm: float = 1.0,
+    train_gates: bool = False,
+    q_chunk_tokens: int = 512,
+    device: torch.device | str | None = None,
+) -> dict[str, Any]:
+    """Stage-1: Freeze backbone and distill block-level dense attention mass into SSA routers."""
+    dev = _resolve_device(model, device)
+    model.to(dev)
+    model.train()
+
+    trainable_params = freeze_backbone_for_router_distillation(model, train_gates=train_gates)
+    ssa_modules = get_ssa_attention_modules(model)
+    optimizer = torch.optim.AdamW(trainable_params, lr=lr, weight_decay=weight_decay)
+
+    loss_history: list[float] = []
+    start_vram = _track_vram_start(dev)
+    batch_iter = cycle(dataloader)
+
+    for attn in ssa_modules:
+        attn.store_router_output = True
+        attn.store_teacher_qk = True
+
+    try:
+        for _ in range(num_steps):
+            batch = next(batch_iter)
+            input_ids, _ = _extract_batch(batch, dev)
+
+            optimizer.zero_grad(set_to_none=True)
+            _ = model(input_ids=input_ids, use_cache=False)
+
+            layer_kls = _compute_layer_kl_losses(ssa_modules, q_chunk_tokens=q_chunk_tokens)
+            if not layer_kls:
+                raise RuntimeError("No layer KL losses collected during Stage-1 forward pass.")
+
+            loss = torch.stack(layer_kls).mean()
+            loss.backward()
+            if max_grad_norm > 0.0:
+                torch.nn.utils.clip_grad_norm_(trainable_params, max_grad_norm)
+            optimizer.step()
+
+            loss_history.append(float(loss.detach().item()))
+            for attn in ssa_modules:
+                attn.clear_cached_diagnostics()
+    finally:
+        for attn in ssa_modules:
+            attn.store_router_output = False
+            attn.store_teacher_qk = False
+            attn.clear_cached_diagnostics()
+
+    peak_vram = _track_vram_end(dev, start_vram)
+    return {
+        "loss_history": loss_history,
+        "initial_loss": loss_history[0] if loss_history else 0.0,
+        "final_loss": loss_history[-1] if loss_history else 0.0,
+        "num_trainable_params": sum(p.numel() for p in trainable_params),
+        "peak_vram_bytes": peak_vram,
+    }
+
+
+def train_stage2_sparse_adapt(
+    model: nn.Module,
+    dataloader: Iterable[Any],
+    *,
+    num_steps: int,
+    lr: float = 1e-4,
+    weight_decay: float = 0.01,
+    kl_weight: float = 0.05,
+    max_grad_norm: float = 1.0,
+    train_only_attn_and_router: bool = False,
+    gradient_checkpointing: bool = False,
+    curriculum: ProgressiveLengthCurriculum | None = None,
+    q_chunk_tokens: int = 512,
+    device: torch.device | str | None = None,
+) -> dict[str, Any]:
+    """Stage-2: End-to-end sparse adaptation with causal LM + optional auxiliary router KL loss."""
+    dev = _resolve_device(model, device)
+    model.to(dev)
+    model.train()
+
+    if gradient_checkpointing and hasattr(model, "gradient_checkpointing_enable"):
+        model.gradient_checkpointing_enable()
+
+    trainable_params = unfreeze_model_for_sparse_adapt(
+        model, train_only_attn_and_router=train_only_attn_and_router
+    )
+    ssa_modules = get_ssa_attention_modules(model)
+    optimizer = torch.optim.AdamW(trainable_params, lr=lr, weight_decay=weight_decay)
+
+    loss_history: list[float] = []
+    lm_loss_history: list[float] = []
+    kl_loss_history: list[float] = []
+    start_vram = _track_vram_start(dev)
+    batch_iter = cycle(dataloader)
+
+    use_kl = kl_weight > 0.0 and any(
+        attn.router.compressor is not None or attn.router.lightning_indexer is not None
+        for attn in ssa_modules
+    )
+    if use_kl:
+        for attn in ssa_modules:
+            attn.store_router_output = True
+            attn.store_teacher_qk = True
+
+    last_stage_idx = -1
+    try:
+        for step in range(num_steps):
+            if curriculum is not None:
+                stage_idx = curriculum.stage_index_for_step(step)
+                if stage_idx != last_stage_idx:
+                    stage = curriculum.stages[stage_idx]
+                    curriculum.apply_stage_to_model(model, stage)
+                    for pg in optimizer.param_groups:
+                        pg["lr"] = lr * stage.lr_scale
+                    last_stage_idx = stage_idx
+
+            batch = next(batch_iter)
+            input_ids, labels = _extract_batch(batch, dev)
+
+            optimizer.zero_grad(set_to_none=True)
+            out = model(input_ids=input_ids, use_cache=False)
+
+            layer_kls = (
+                _compute_layer_kl_losses(ssa_modules, q_chunk_tokens=q_chunk_tokens)
+                if use_kl
+                else None
+            )
+            total_loss, metrics = compute_ssa_training_loss(
+                out.logits, labels, router_kl_losses=layer_kls, kl_weight=kl_weight if use_kl else 0.0
+            )
+            total_loss.backward()
+            if max_grad_norm > 0.0:
+                torch.nn.utils.clip_grad_norm_(trainable_params, max_grad_norm)
+            optimizer.step()
+
+            loss_history.append(metrics["total_loss"])
+            lm_loss_history.append(metrics["lm_loss"])
+            kl_loss_history.append(metrics["kl_loss"])
+            for attn in ssa_modules:
+                attn.clear_cached_diagnostics()
+    finally:
+        for attn in ssa_modules:
+            attn.store_router_output = False
+            attn.store_teacher_qk = False
+            attn.clear_cached_diagnostics()
+
+    peak_vram = _track_vram_end(dev, start_vram)
+    return {
+        "loss_history": loss_history,
+        "lm_loss_history": lm_loss_history,
+        "kl_loss_history": kl_loss_history,
+        "initial_loss": loss_history[0] if loss_history else 0.0,
+        "final_loss": loss_history[-1] if loss_history else 0.0,
+        "num_trainable_params": sum(p.numel() for p in trainable_params),
+        "peak_vram_bytes": peak_vram,
+    }
+
+
+def _build_cli_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Open-SSA Stage-1 & Stage-2 training runner.")
+    parser.add_argument("--model", type=str, default="Qwen/Qwen3-8B", help="HF model ID or local path.")
+    parser.add_argument("--toy", action="store_true", help="Use a small 2-layer toy Qwen3 model.")
+    parser.add_argument("--config", type=str, default="configs/ssa_qwen3_8b_4m.yaml", help="SSAConfig YAML.")
+    parser.add_argument("--stage", choices=["1_distill", "2_adapt"], default="1_distill")
+    parser.add_argument("--steps", type=int, default=20)
+    parser.add_argument("--seq-len", type=int, default=512)
+    parser.add_argument("--batch-size", type=int, default=1)
+    parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--kl-weight", type=float, default=0.05)
+    parser.add_argument("--apply-yarn", action="store_true")
+    parser.add_argument("--gradient-checkpointing", action="store_true")
+    parser.add_argument("--output-dir", type=str, default="runs/ssa_train")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = _build_cli_parser().parse_args(argv)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+
+    if args.toy:
+        from transformers import Qwen3Config, Qwen3ForCausalLM
+
+        qcfg = Qwen3Config(
+            vocab_size=1024,
+            hidden_size=256,
+            intermediate_size=512,
+            num_hidden_layers=2,
+            num_attention_heads=8,
+            num_key_value_heads=2,
+            head_dim=32,
+            max_position_embeddings=max(32_768, args.seq_len),
+        )
+        model = Qwen3ForCausalLM(qcfg).to(device=device, dtype=dtype)
+        ssa_cfg = SSAConfig(
+            num_hidden_layers=2,
+            num_attention_heads=8,
+            num_key_value_heads=2,
+            head_dim=32,
+            block_size=32,
+            superblock_size=128,
+            n_sink_blocks=1,
+            n_window_blocks=2,
+            k_min=1,
+            k_max=4,
+            router_type="lightning_fp8" if args.stage == "1_distill" else "hybrid_cmp",
+            fusion_mode="unified" if args.stage == "1_distill" else "gated_tripath",
+            enable_duo_attention=False,
+            max_context_length=max(32_768, args.seq_len),
+        )
+        vocab_size = 1024
+    else:
+        from transformers import AutoModelForCausalLM
+
+        ssa_cfg = SSAConfig.from_yaml(args.config)
+        model = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype=dtype).to(device)
+        vocab_size = int(model.config.vocab_size)
+
+    patch_hf_model_with_ssa(model, ssa_cfg, apply_yarn=args.apply_yarn)
+    dataset = SyntheticNeedleDataset(
+        num_samples=max(4, args.batch_size * 4),
+        seq_len=args.seq_len,
+        vocab_size=vocab_size,
+    )
+    loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=True)
+
+    if args.stage == "1_distill":
+        metrics = train_stage1_router_distillation(model, loader, num_steps=args.steps, lr=args.lr, device=device)
+    else:
+        metrics = train_stage2_sparse_adapt(
+            model,
+            loader,
+            num_steps=args.steps,
+            lr=args.lr,
+            kl_weight=args.kl_weight,
+            gradient_checkpointing=args.gradient_checkpointing,
+            device=device,
+        )
+
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    torch.save(model.state_dict(), out_dir / "ssa_router_or_model.pt")
+    with (out_dir / "train_metrics.json").open("w", encoding="utf-8") as f:
+        json.dump(metrics, f, indent=2)
+    print(f"Saved checkpoint & metrics to {out_dir} (final_loss={metrics['final_loss']:.4f})")
+
+
+if __name__ == "__main__":
+    main()

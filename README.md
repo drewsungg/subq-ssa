@@ -37,4 +37,23 @@ pytest -v -s tests/test_m0_env.py
 | **M3** | Triton split atomic-free backward (`dQ`, inverted-CSR `dK/dV`) & autograd | **Done** |
 | **M4** | FP8 KIVI-aligned quant & 3-tier paged KV cache (1M–4M stress test) | **Done** |
 | **M5** | YaRN RoPE + HF `Qwen3-8B` attention patch | **Done** |
-| **M6** | Stage-1 KL router distillation, curriculum training, RULER & FA2/FA3 bench | Pending |
+| **M6** | Stage-1 KL router distillation, curriculum training, RULER & FA2/FA3 bench | **Done** |
+
+## Training & Evaluation CLI
+
+```bash
+# Stage-1: Freeze backbone and distill dense block mass into SSA routers
+python -m training.train_ssa --model Qwen/Qwen3-8B --config configs/ssa_qwen3_8b_4m.yaml --stage 1_distill --apply-yarn --steps 500 --seq-len 4096
+
+# Stage-2: Sparse end-to-end adaptation (gated_tripath + auxiliary KL loss)
+python -m training.train_ssa --model Qwen/Qwen3-8B --config configs/ssa_qwen3_8b_4m.yaml --stage 2_adapt --apply-yarn --gradient-checkpointing --steps 500 --seq-len 32768
+
+# RULER / Multi-key Passkey NIAH evaluation
+python -m evals.ruler_niah --model Qwen/Qwen3-8B --config configs/ssa_qwen3_8b_4m.yaml --apply-yarn --context-lens 4096,32768,131072,1048576 --depths 0.1,0.5,0.9
+
+# Chunked Perplexity (dense vs. SSA delta)
+python -m evals.perplexity --model Qwen/Qwen3-8B --config configs/ssa_qwen3_8b_4m.yaml --apply-yarn --compare-dense --synthetic-len 8192
+
+# Triton SSA vs. PyTorch SDPA kernel benchmark
+python -m evals.bench_kernels --config configs/ssa_qwen3_8b_4m.yaml --seq-lens 2048,8192,32768,131072 --output-csv bench.csv --output-md bench.md
+```

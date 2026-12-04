@@ -126,6 +126,11 @@ class YaRNRotaryEmbedding(nn.Module):
         self.base = base
         self.original_max_seq_len = original_max_position_embeddings
         self.max_seq_len_cached = max_position_embeddings
+        self.beta_fast = beta_fast
+        self.beta_slow = beta_slow
+        self.mscale = mscale
+        self.mscale_all_dim = mscale_all_dim
+        self.ssa_active_tokens = ssa_active_tokens
 
         inv_freq, self.attention_scaling = compute_yarn_inv_freq(
             head_dim=head_dim,
@@ -139,6 +144,29 @@ class YaRNRotaryEmbedding(nn.Module):
             ssa_active_tokens=ssa_active_tokens,
         )
         self.register_buffer("inv_freq", inv_freq, persistent=False)
+
+    def update_max_position_embeddings(
+        self,
+        max_position_embeddings: int,
+        ssa_active_tokens: int | None = None,
+    ) -> None:
+        """Recompute YaRN inverse frequencies and temperature scaling for a new context length."""
+        if ssa_active_tokens is not None:
+            self.ssa_active_tokens = ssa_active_tokens
+        inv_freq, self.attention_scaling = compute_yarn_inv_freq(
+            head_dim=self.head_dim,
+            base=self.base,
+            original_max_position_embeddings=self.original_max_seq_len,
+            max_position_embeddings=max_position_embeddings,
+            beta_fast=self.beta_fast,
+            beta_slow=self.beta_slow,
+            mscale=self.mscale,
+            mscale_all_dim=self.mscale_all_dim,
+            ssa_active_tokens=self.ssa_active_tokens,
+        )
+        inv_freq = inv_freq.to(device=self.inv_freq.device, dtype=self.inv_freq.dtype)
+        self.inv_freq.copy_(inv_freq)
+        self.max_seq_len_cached = max_position_embeddings
 
     def forward(
         self,
