@@ -114,19 +114,21 @@ def _quantize_kv_blocks_kernel(
     BLOCK_D: tl.constexpr,
 ):
     """Fused KIVI FP8 quantization: per-channel K scales, per-token V scales."""
-    blk_id = tl.program_id(0)
+    blk_id = tl.program_id(0).to(tl.int64)
     offs_n = tl.arange(0, BLOCK_N)
     offs_d = tl.arange(0, BLOCK_D)
+    offs_n_i64 = offs_n.to(tl.int64)
+    offs_d_i64 = offs_d.to(tl.int64)
     mask_d = offs_d < D
     mask_nd = mask_d[None, :]
 
     k_f32 = tl.load(
-        K_ptr + blk_id * stride_kb + offs_n[:, None] * stride_kn + offs_d[None, :] * stride_kd,
+        K_ptr + blk_id * stride_kb + offs_n_i64[:, None] * stride_kn + offs_d_i64[None, :] * stride_kd,
         mask=mask_nd,
         other=0.0,
     ).to(tl.float32)
     v_f32 = tl.load(
-        V_ptr + blk_id * stride_vb + offs_n[:, None] * stride_vn + offs_d[None, :] * stride_vd,
+        V_ptr + blk_id * stride_vb + offs_n_i64[:, None] * stride_vn + offs_d_i64[None, :] * stride_vd,
         mask=mask_nd,
         other=0.0,
     ).to(tl.float32)
@@ -141,21 +143,21 @@ def _quantize_kv_blocks_kernel(
     v_q = tl.clamp(v_f32 / v_scale_f32[:, None], -448.0, 448.0).to(V_fp8_ptr.dtype.element_ty)
 
     tl.store(
-        K_scale_ptr + blk_id * stride_ksb + offs_d * stride_ksd,
+        K_scale_ptr + blk_id * stride_ksb + offs_d_i64 * stride_ksd,
         k_scale_bf16,
         mask=mask_d,
     )
     tl.store(
-        V_scale_ptr + blk_id * stride_vsb + offs_n * stride_vsn,
+        V_scale_ptr + blk_id * stride_vsb + offs_n_i64 * stride_vsn,
         v_scale_bf16,
     )
     tl.store(
-        K_fp8_ptr + blk_id * stride_kfb + offs_n[:, None] * stride_kfn + offs_d[None, :] * stride_kfd,
+        K_fp8_ptr + blk_id * stride_kfb + offs_n_i64[:, None] * stride_kfn + offs_d_i64[None, :] * stride_kfd,
         k_q,
         mask=mask_nd,
     )
     tl.store(
-        V_fp8_ptr + blk_id * stride_vfb + offs_n[:, None] * stride_vfn + offs_d[None, :] * stride_vfd,
+        V_fp8_ptr + blk_id * stride_vfb + offs_n_i64[:, None] * stride_vfn + offs_d_i64[None, :] * stride_vfd,
         v_q,
         mask=mask_nd,
     )
@@ -349,57 +351,67 @@ def _ssa_paged_prefill_fwd_kernel(
     h_q = pid_bh % H_q
     h_kv = h_q // G
 
+    b_i64 = b_idx.to(tl.int64)
+    hq_i64 = h_q.to(tl.int64)
+    hkv_i64 = h_kv.to(tl.int64)
+
     q_start = pid_m * BLOCK_M
     route_m = q_start // Q_BLOCK_SIZE
+    route_m_i64 = route_m.to(tl.int64)
 
     offs_m = q_start + tl.arange(0, BLOCK_M)
     offs_d = tl.arange(0, BLOCK_D)
+    offs_m_i64 = offs_m.to(tl.int64)
+    offs_d_i64 = offs_d.to(tl.int64)
     mask_m = offs_m < N_q
     mask_d = offs_d < D
 
     q_tile = tl.load(
-        Q_ptr + b_idx * stride_qb + h_q * stride_qh + offs_m[:, None] * stride_qn + offs_d[None, :] * stride_qd,
+        Q_ptr + b_i64 * stride_qb + hq_i64 * stride_qh + offs_m_i64[:, None] * stride_qn + offs_d_i64[None, :] * stride_qd,
         mask=mask_m[:, None] & mask_d[None, :],
         other=0.0,
     )
 
-    n_steps = tl.load(NSteps_ptr + b_idx * stride_nb + h_kv * stride_nh + route_m * stride_nm)
-    s_base = SlotIdx_ptr + b_idx * stride_sb + h_kv * stride_sh + route_m * stride_sm
-    l_base = LogicalIdx_ptr + b_idx * stride_lb + h_kv * stride_lh + route_m * stride_lm
+    n_steps = tl.load(NSteps_ptr + b_i64 * stride_nb + hkv_i64 * stride_nh + route_m_i64 * stride_nm)
+    s_base = SlotIdx_ptr + b_i64 * stride_sb + hkv_i64 * stride_sh + route_m_i64 * stride_sm
+    l_base = LogicalIdx_ptr + b_i64 * stride_lb + hkv_i64 * stride_lh + route_m_i64 * stride_lm
 
     m_i = tl.full([BLOCK_M], float("-inf"), dtype=tl.float32)
     l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
     acc = tl.zeros([BLOCK_M, BLOCK_D], dtype=tl.float32)
 
     offs_n_local = tl.arange(0, BLOCK_N)
+    offs_n_local_i64 = offs_n_local.to(tl.int64)
     q_pos = q_offset + offs_m
 
     for step in range(0, n_steps):
-        slot_id = tl.load(s_base + step * stride_sk)
+        step_i64 = step.to(tl.int64)
+        slot_id = tl.load(s_base + step_i64 * stride_sk)
         if slot_id >= 0:
-            logical_blk = tl.load(l_base + step * stride_lk)
+            slot_i64 = slot_id.to(tl.int64)
+            logical_blk = tl.load(l_base + step_i64 * stride_lk)
             offs_n = logical_blk * BLOCK_N + offs_n_local
             mask_kv = (offs_n[:, None] < N_kv) & mask_d[None, :]
 
             k_raw = tl.load(
-                KPool_ptr + slot_id * stride_kp0 + offs_n_local[:, None] * stride_kp1 + offs_d[None, :] * stride_kp2,
+                KPool_ptr + slot_i64 * stride_kp0 + offs_n_local_i64[:, None] * stride_kp1 + offs_d_i64[None, :] * stride_kp2,
                 mask=mask_kv,
                 other=0.0,
             )
             v_raw = tl.load(
-                VPool_ptr + slot_id * stride_vp0 + offs_n_local[:, None] * stride_vp1 + offs_d[None, :] * stride_vp2,
+                VPool_ptr + slot_i64 * stride_vp0 + offs_n_local_i64[:, None] * stride_vp1 + offs_d_i64[None, :] * stride_vp2,
                 mask=mask_kv,
                 other=0.0,
             )
 
             if IS_FP8:
                 k_s = tl.load(
-                    KScales_ptr + slot_id * stride_ks0 + offs_d * stride_ks1,
+                    KScales_ptr + slot_i64 * stride_ks0 + offs_d_i64 * stride_ks1,
                     mask=mask_d,
                     other=1.0,
                 ).to(tl.float32)
                 v_s = tl.load(
-                    VScales_ptr + slot_id * stride_vs0 + offs_n_local * stride_vs1
+                    VScales_ptr + slot_i64 * stride_vs0 + offs_n_local_i64 * stride_vs1
                 ).to(tl.float32)
                 k_tile = (k_raw.to(tl.float32) * k_s[None, :]).to(Q_ptr.dtype.element_ty)
                 v_tile = (v_raw.to(tl.float32) * v_s[:, None]).to(Q_ptr.dtype.element_ty)
@@ -433,12 +445,12 @@ def _ssa_paged_prefill_fwd_kernel(
     )
 
     tl.store(
-        O_ptr + b_idx * stride_ob + h_q * stride_oh + offs_m[:, None] * stride_on + offs_d[None, :] * stride_od,
+        O_ptr + b_i64 * stride_ob + hq_i64 * stride_oh + offs_m_i64[:, None] * stride_on + offs_d_i64[None, :] * stride_od,
         out_tile.to(O_ptr.dtype.element_ty),
         mask=mask_m[:, None] & mask_d[None, :],
     )
     tl.store(
-        LSE_ptr + b_idx * stride_lseb + h_q * stride_lseh + offs_m * stride_lsen,
+        LSE_ptr + b_i64 * stride_lseb + hq_i64 * stride_lseh + offs_m_i64 * stride_lsen,
         lse_tile,
         mask=mask_m,
     )
@@ -504,58 +516,67 @@ def _ssa_paged_decode_fwd_kernel(
     b_idx = pid_bh // H_kv
     h_kv = pid_bh % H_kv
 
+    split_i64 = split_id.to(tl.int64)
+    b_i64 = b_idx.to(tl.int64)
+    hkv_i64 = h_kv.to(tl.int64)
+
     offs_g = tl.arange(0, BLOCK_G)
     offs_d = tl.arange(0, BLOCK_D)
+    offs_d_i64 = offs_d.to(tl.int64)
     mask_g = offs_g < G
     mask_d = offs_d < D
     h_q_offs = h_kv * G + offs_g
+    h_q_offs_i64 = h_q_offs.to(tl.int64)
 
     q_tile = tl.load(
-        Q_ptr + b_idx * stride_qb + h_q_offs[:, None] * stride_qh + offs_d[None, :] * stride_qd,
+        Q_ptr + b_i64 * stride_qb + h_q_offs_i64[:, None] * stride_qh + offs_d_i64[None, :] * stride_qd,
         mask=mask_g[:, None] & mask_d[None, :],
         other=0.0,
     )
 
-    n_steps = tl.load(NSteps_ptr + b_idx * stride_nb + h_kv * stride_nh)
+    n_steps = tl.load(NSteps_ptr + b_i64 * stride_nb + hkv_i64 * stride_nh)
     per_split = (n_steps + NUM_SPLITS - 1) // NUM_SPLITS
     step_start = split_id * per_split
     step_end = tl.minimum(n_steps, step_start + per_split)
 
-    s_base = SlotIdx_ptr + b_idx * stride_sb + h_kv * stride_sh
-    l_base = LogicalIdx_ptr + b_idx * stride_lb + h_kv * stride_lh
+    s_base = SlotIdx_ptr + b_i64 * stride_sb + hkv_i64 * stride_sh
+    l_base = LogicalIdx_ptr + b_i64 * stride_lb + hkv_i64 * stride_lh
 
     m_i = tl.full([BLOCK_G], float("-inf"), dtype=tl.float32)
     l_i = tl.zeros([BLOCK_G], dtype=tl.float32)
     acc = tl.zeros([BLOCK_G, BLOCK_D], dtype=tl.float32)
 
     offs_n_local = tl.arange(0, BLOCK_N)
+    offs_n_local_i64 = offs_n_local.to(tl.int64)
 
     for step in range(step_start, step_end):
-        slot_id = tl.load(s_base + step * stride_sk)
+        step_i64 = step.to(tl.int64)
+        slot_id = tl.load(s_base + step_i64 * stride_sk)
         if slot_id >= 0:
-            logical_blk = tl.load(l_base + step * stride_lk)
+            slot_i64 = slot_id.to(tl.int64)
+            logical_blk = tl.load(l_base + step_i64 * stride_lk)
             offs_n = logical_blk * BLOCK_N + offs_n_local
             mask_kv = (offs_n[:, None] < N_kv) & mask_d[None, :]
 
             k_raw = tl.load(
-                KPool_ptr + slot_id * stride_kp0 + offs_n_local[:, None] * stride_kp1 + offs_d[None, :] * stride_kp2,
+                KPool_ptr + slot_i64 * stride_kp0 + offs_n_local_i64[:, None] * stride_kp1 + offs_d_i64[None, :] * stride_kp2,
                 mask=mask_kv,
                 other=0.0,
             )
             v_raw = tl.load(
-                VPool_ptr + slot_id * stride_vp0 + offs_n_local[:, None] * stride_vp1 + offs_d[None, :] * stride_vp2,
+                VPool_ptr + slot_i64 * stride_vp0 + offs_n_local_i64[:, None] * stride_vp1 + offs_d_i64[None, :] * stride_vp2,
                 mask=mask_kv,
                 other=0.0,
             )
 
             if IS_FP8:
                 k_s = tl.load(
-                    KScales_ptr + slot_id * stride_ks0 + offs_d * stride_ks1,
+                    KScales_ptr + slot_i64 * stride_ks0 + offs_d_i64 * stride_ks1,
                     mask=mask_d,
                     other=1.0,
                 ).to(tl.float32)
                 v_s = tl.load(
-                    VScales_ptr + slot_id * stride_vs0 + offs_n_local * stride_vs1
+                    VScales_ptr + slot_i64 * stride_vs0 + offs_n_local_i64 * stride_vs1
                 ).to(tl.float32)
                 k_tile = (k_raw.to(tl.float32) * k_s[None, :]).to(Q_ptr.dtype.element_ty)
                 v_tile = (v_raw.to(tl.float32) * v_s[:, None]).to(Q_ptr.dtype.element_ty)
@@ -589,12 +610,12 @@ def _ssa_paged_decode_fwd_kernel(
     )
 
     tl.store(
-        OPartial_ptr + b_idx * stride_ob + h_q_offs[:, None] * stride_oh + split_id * stride_os + offs_d[None, :] * stride_od,
+        OPartial_ptr + b_i64 * stride_ob + h_q_offs_i64[:, None] * stride_oh + split_i64 * stride_os + offs_d_i64[None, :] * stride_od,
         out_tile,
         mask=mask_g[:, None] & mask_d[None, :],
     )
     tl.store(
-        LSEPartial_ptr + b_idx * stride_lseb + h_q_offs * stride_lseh + split_id * stride_lses,
+        LSEPartial_ptr + b_i64 * stride_lseb + h_q_offs_i64 * stride_lseh + split_i64 * stride_lses,
         lse_tile,
         mask=mask_g,
     )
