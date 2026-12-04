@@ -57,10 +57,14 @@ class SSAAttention(nn.Module):
         q_norm: nn.Module | None = None,
         k_norm: nn.Module | None = None,
         superblock_threshold: int = 4096,
+        has_q_gate: bool = False,
+        ssa_layer_idx: int | None = None,
     ) -> None:
         super().__init__()
         self.ssa_config = ssa_config
         self.layer_idx = layer_idx
+        self.ssa_layer_idx = layer_idx if ssa_layer_idx is None else ssa_layer_idx
+        self.has_q_gate = has_q_gate
         self.hidden_size = hidden_size
         self.num_heads = ssa_config.num_attention_heads
         self.num_key_value_heads = ssa_config.num_key_value_heads
@@ -156,7 +160,13 @@ class SSAAttention(nn.Module):
         q_shape = (bsz, n_q, self.num_heads, self.head_dim)
         kv_shape = (bsz, n_q, self.num_key_value_heads, self.head_dim)
 
-        q = self.q_proj(hidden_states).view(q_shape)
+        if self.has_q_gate:
+            q_raw = self.q_proj(hidden_states).view(bsz, n_q, self.num_heads, self.head_dim * 2)
+            q, q_gate = torch.chunk(q_raw, 2, dim=-1)
+            q_gate = q_gate.reshape(bsz, n_q, self.num_heads * self.head_dim)
+        else:
+            q = self.q_proj(hidden_states).view(q_shape)
+            q_gate = None
         k = self.k_proj(hidden_states).view(kv_shape)
         v = self.v_proj(hidden_states).view(kv_shape)
 
@@ -181,14 +191,22 @@ class SSAAttention(nn.Module):
         qb = 1 if n_q == 1 else blk_sz
 
         if active_cache is not None and (
-            hasattr(active_cache, "ssa_cache") or hasattr(active_cache, "append")
+            hasattr(active_cache, "ssa_cache")
+            or hasattr(active_cache, "_open_ssa_cache")
+            or hasattr(active_cache, "append")
         ):
             # Paged Hierarchical SSA KV Cache path
-            ssa_cache = active_cache.ssa_cache if hasattr(active_cache, "ssa_cache") else active_cache
-            q_offset = ssa_cache.seq_len(self.layer_idx)
-            ssa_cache.append(self.layer_idx, k, v)
-            cur_len = ssa_cache.seq_len(self.layer_idx)
-            k_min, k_max = ssa_cache.get_envelopes(self.layer_idx)
+            if hasattr(active_cache, "ssa_cache"):
+                ssa_cache = active_cache.ssa_cache
+            elif hasattr(active_cache, "_open_ssa_cache"):
+                ssa_cache = active_cache._open_ssa_cache
+            else:
+                ssa_cache = active_cache
+            cache_l_idx = self.ssa_layer_idx
+            q_offset = ssa_cache.seq_len(cache_l_idx)
+            ssa_cache.append(cache_l_idx, k, v)
+            cur_len = ssa_cache.seq_len(cache_l_idx)
+            k_min, k_max = ssa_cache.get_envelopes(cache_l_idx)
 
             rout = self.router.route_from_envelopes(
                 q,
@@ -199,9 +217,9 @@ class SSAAttention(nn.Module):
                 q_block_size=qb,
                 duo_head_mask=self.duo_head_mask,
             )
-            ssa_cache.update_utility(self.layer_idx, rout.block_indices, rout.block_scores)
+            ssa_cache.update_utility(cache_l_idx, rout.block_indices, rout.block_scores)
             o_sel = ssa_cache.attend(
-                self.layer_idx,
+                cache_l_idx,
                 q,
                 rout.block_indices,
                 q_offset=q_offset,
@@ -282,5 +300,8 @@ class SSAAttention(nn.Module):
         if self.store_router_output:
             self.last_router_output = rout
 
-        attn_out = self.o_proj(out.reshape(bsz, n_q, self.num_heads * self.head_dim).contiguous())
+        flat_out = out.reshape(bsz, n_q, self.num_heads * self.head_dim).contiguous()
+        if q_gate is not None:
+            flat_out = flat_out * torch.sigmoid(q_gate)
+        attn_out = self.o_proj(flat_out)
         return attn_out, None

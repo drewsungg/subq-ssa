@@ -59,6 +59,15 @@ class HFSSACache(Cache):
         raise NotImplementedError("Beam search >1 reordering not yet supported for SSAKVCache.")
 
 
+def _resolve_text_backbone_and_config(model: nn.Module):
+    """Resolve text backbone module and text config for both CausalLM and multimodal VL/MoE models."""
+    inner = model.model if hasattr(model, "model") else model
+    backbone = inner.language_model if hasattr(inner, "language_model") else inner
+    cfg = getattr(model, "config", None)
+    text_cfg = getattr(cfg, "text_config", cfg) if cfg is not None else None
+    return backbone, text_cfg
+
+
 def patch_hf_model_with_ssa(
     model: nn.Module,
     ssa_config: SSAConfig,
@@ -68,19 +77,33 @@ def patch_hf_model_with_ssa(
     layer_indices: Sequence[int] | None = None,
     superblock_threshold: int = 4096,
 ) -> nn.Module:
-    """Replace attention layers (and optionally RoPE) on a HF CausalLM with Open-SSA."""
-    backbone = model.model if hasattr(model, "model") else model
+    """Replace attention layers (and optionally RoPE) on a HF CausalLM/VLM with Open-SSA."""
+    backbone, text_cfg = _resolve_text_backbone_and_config(model)
     layers = backbone.layers
-    target_set = set(range(len(layers))) if layer_indices is None else set(layer_indices)
+    layer_types = getattr(text_cfg, "layer_types", None)
 
+    if layer_indices is not None:
+        target_set = set(layer_indices)
+    elif layer_types is not None:
+        target_set = {i for i, lt in enumerate(layer_types) if lt == "full_attention"}
+    else:
+        target_set = set(range(len(layers)))
+
+    if text_cfg is not None:
+        text_cfg._attn_implementation = "sdpa"
     if hasattr(model, "config"):
         model.config._attn_implementation = "sdpa"
 
-    hidden_size = int(model.config.hidden_size)
+    hidden_size = int(text_cfg.hidden_size)
+    ssa_idx = 0
     for idx, layer in enumerate(layers):
         if idx not in target_set:
             continue
         orig_attn = layer.self_attn
+        has_q_gate = (
+            getattr(orig_attn.q_proj, "out_features", 0)
+            == ssa_config.num_attention_heads * ssa_config.head_dim * 2
+        )
         layer.self_attn = SSAAttention(
             ssa_config=ssa_config,
             layer_idx=idx,
@@ -92,15 +115,18 @@ def patch_hf_model_with_ssa(
             q_norm=getattr(orig_attn, "q_norm", None),
             k_norm=getattr(orig_attn, "k_norm", None),
             superblock_threshold=superblock_threshold,
+            has_q_gate=has_q_gate,
+            ssa_layer_idx=ssa_idx,
         )
+        ssa_idx += 1
 
     if apply_yarn and hasattr(backbone, "rotary_emb"):
-        rope_params = getattr(model.config, "rope_parameters", None) or {}
+        rope_params = getattr(text_cfg, "rope_parameters", None) or {}
         rope_theta = float(
-            rope_params.get("rope_theta", getattr(model.config, "rope_theta", 1_000_000.0))
+            rope_params.get("rope_theta", getattr(text_cfg, "rope_theta", 1_000_000.0))
         )
         orig_max_pos = (
-            int(getattr(model.config, "max_position_embeddings", 32_768))
+            int(getattr(text_cfg, "max_position_embeddings", 32_768))
             if orig_max_position_embeddings is None
             else orig_max_position_embeddings
         )
@@ -111,9 +137,10 @@ def patch_hf_model_with_ssa(
             max_position_embeddings=ssa_config.max_context_length,
             ssa_active_tokens=ssa_active_tokens,
         )
-        model.config.max_position_embeddings = ssa_config.max_context_length
+        text_cfg.max_position_embeddings = ssa_config.max_context_length
 
     model._ssa_config = ssa_config  # type: ignore[attr-defined]
+    model._ssa_num_layers = ssa_idx  # type: ignore[attr-defined]
     return model
 
 
@@ -128,8 +155,8 @@ def create_ssa_cache_for_model(
 ) -> HFSSACache:
     """Create a matching HFSSACache on the model's device."""
     ref_param = next(model.parameters())
-    backbone = model.model if hasattr(model, "model") else model
-    num_layers = len(backbone.layers)
+    backbone, _ = _resolve_text_backbone_and_config(model)
+    num_layers = getattr(model, "_ssa_num_layers", len(backbone.layers))
     ssa_cache = SSAKVCache(
         config=ssa_config,
         batch_size=batch_size,

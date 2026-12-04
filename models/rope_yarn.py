@@ -98,9 +98,16 @@ def apply_rotary_pos_emb(
     sin: torch.Tensor,
     unsqueeze_dim: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Apply HF-compatible rotary position embeddings to [B, H, N, D] q and k."""
+    """Apply HF-compatible rotary position embeddings (full or partial) to [B, H, N, D] q and k."""
     cos_u = cos.unsqueeze(unsqueeze_dim)
     sin_u = sin.unsqueeze(unsqueeze_dim)
+    rotary_dim = cos_u.shape[-1]
+    if rotary_dim < q.shape[-1]:
+        q_rot, q_pass = q[..., :rotary_dim], q[..., rotary_dim:]
+        k_rot, k_pass = k[..., :rotary_dim], k[..., rotary_dim:]
+        q_embed = torch.cat(((q_rot * cos_u) + (rotate_half(q_rot) * sin_u), q_pass), dim=-1)
+        k_embed = torch.cat(((k_rot * cos_u) + (rotate_half(k_rot) * sin_u), k_pass), dim=-1)
+        return q_embed, k_embed
     q_embed = (q * cos_u) + (rotate_half(q) * sin_u)
     k_embed = (k * cos_u) + (rotate_half(k) * sin_u)
     return q_embed, k_embed

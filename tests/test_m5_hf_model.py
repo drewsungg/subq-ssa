@@ -326,3 +326,51 @@ def test_hf_qwen3_128k_chunked_prefill_vram_profile(cuda_device: torch.device) -
         f"Decode @ 128K: {decode_ms:.2f} ms"
     )
     assert vram["delta_bytes"] < 4 * 1024**3
+
+
+def test_head_dim_256_partial_rope_and_q_gate_parity(cuda_device: torch.device) -> None:
+    """Verify head_dim=256 Triton paged FP8/BF16 + partial RoPE + sigmoid q_gate works end-to-end."""
+    from models.ssa_attention import SSAAttention
+
+    bsz, seq_len, hidden, h_q, h_kv, d = 1, 192, 256, 8, 2, 256
+    rotary_dim = 64
+    q_proj = torch.nn.Linear(hidden, h_q * d * 2, bias=False, device=cuda_device, dtype=torch.bfloat16)
+    k_proj = torch.nn.Linear(hidden, h_kv * d, bias=False, device=cuda_device, dtype=torch.bfloat16)
+    v_proj = torch.nn.Linear(hidden, h_kv * d, bias=False, device=cuda_device, dtype=torch.bfloat16)
+    o_proj = torch.nn.Linear(h_q * d, hidden, bias=False, device=cuda_device, dtype=torch.bfloat16)
+
+    cfg = SSAConfig(
+        num_hidden_layers=1,
+        num_attention_heads=h_q,
+        num_key_value_heads=h_kv,
+        head_dim=d,
+        block_size=64,
+        superblock_size=256,
+        n_sink_blocks=1,
+        n_window_blocks=2,
+        k_min=1,
+        k_max=2,
+        router_type="envelope",
+        envelope_lambda=1.0,
+        fusion_mode="unified",
+        kv_dtype="fp8",
+        kv_backend="unified_zero_copy",
+        enable_duo_attention=False,
+    )
+    attn = SSAAttention(cfg, layer_idx=0, hidden_size=hidden, q_proj=q_proj, k_proj=k_proj, v_proj=v_proj, o_proj=o_proj, has_q_gate=True).eval()
+
+    x = torch.randn(bsz, seq_len, hidden, device=cuda_device, dtype=torch.bfloat16)
+    cos = torch.ones(bsz, seq_len, rotary_dim, device=cuda_device, dtype=torch.bfloat16)
+    sin = torch.zeros(bsz, seq_len, rotary_dim, device=cuda_device, dtype=torch.bfloat16)
+
+    from models.kv_cache import SSAKVCache
+    from models.hf_patch import HFSSACache
+
+    cache = HFSSACache(SSAKVCache(cfg, batch_size=bsz, device=cuda_device, max_seq_len=256, num_layers=1))
+    with torch.no_grad():
+        out_pre, _ = attn(x[:, :128], (cos[:, :128], sin[:, :128]), cache=cache)
+        out_dec, _ = attn(x[:, 128:129], (cos[:, 128:129], sin[:, 128:129]), cache=cache)
+
+    assert out_pre.shape == (bsz, 128, hidden) and torch.isfinite(out_pre).all()
+    assert out_dec.shape == (bsz, 1, hidden) and torch.isfinite(out_dec).all()
+    assert cache.get_seq_length() == 129

@@ -728,7 +728,7 @@ def ssa_paged_attention_fwd_triton(
             CAUSAL=causal,
             IS_FP8=is_fp8,
             DOT_PRECISION=dot_precision,
-            num_stages=1 if q.dtype == torch.float32 else 2,
+            num_stages=1 if (q.dtype == torch.float32 or d > 128) else 2,
             num_warps=4,
         )
         if num_splits == 1:
