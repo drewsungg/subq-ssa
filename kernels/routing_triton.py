@@ -245,3 +245,376 @@ def envelope_block_scores_triton(
         num_stages=num_stages,
     )
     return out
+
+
+@triton.jit
+def _box_envelope_gqa_scores_kernel(
+    Q_min_ptr,
+    Q_max_ptr,
+    K_min_ptr,
+    K_max_ptr,
+    Out_ptr,
+    M_q,
+    M_kv,
+    D,
+    sm_scale,
+    stride_qb,
+    stride_qm,
+    stride_qh,
+    stride_qd,
+    stride_kb,
+    stride_km,
+    stride_kh,
+    stride_kd,
+    stride_ob,
+    stride_oh,
+    stride_om,
+    stride_ok,
+    H_kv,
+    G: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    DOT_PRECISION: tl.constexpr,
+):
+    """Fused GQA-max 4-quadrant box-envelope block scores [B, H_kv, M_q, M_kv]."""
+    pid_m = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    pid_bh = tl.program_id(2)
+
+    b_idx = pid_bh // H_kv
+    h_kv = pid_bh % H_kv
+    b_i64 = b_idx.to(tl.int64)
+    hkv_i64 = h_kv.to(tl.int64)
+
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_k = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
+    offs_d = tl.arange(0, BLOCK_D)
+    offs_m_i64 = offs_m.to(tl.int64)
+    offs_k_i64 = offs_k.to(tl.int64)
+    offs_d_i64 = offs_d.to(tl.int64)
+
+    mask_m = offs_m < M_q
+    mask_k = offs_k < M_kv
+    mask_d = offs_d < D
+    mask_kd = mask_k[:, None] & mask_d[None, :]
+    mask_md = mask_m[:, None] & mask_d[None, :]
+
+    dt = Q_min_ptr.dtype.element_ty
+    k_base = b_i64 * stride_kb + hkv_i64 * stride_kh
+    k_ptrs_off = offs_k_i64[:, None] * stride_km + offs_d_i64[None, :] * stride_kd
+    k_min_tile = tl.load(K_min_ptr + k_base + k_ptrs_off, mask=mask_kd, other=0.0)
+    k_max_tile = tl.load(K_max_ptr + k_base + k_ptrs_off, mask=mask_kd, other=0.0)
+
+    kp_max = tl.maximum(k_max_tile, 0.0).to(dt)
+    kn_min = tl.minimum(k_min_tile, 0.0).to(dt)
+    kp_min = tl.maximum(k_min_tile, 0.0).to(dt)
+    kn_max = tl.minimum(k_max_tile, 0.0).to(dt)
+
+    best = tl.full([BLOCK_M, BLOCK_K], float("-inf"), dtype=tl.float32)
+    q_m_off = b_i64 * stride_qb + offs_m_i64[:, None] * stride_qm + offs_d_i64[None, :] * stride_qd
+
+    for g_i in range(0, G):
+        hq_i64 = (h_kv * G + g_i).to(tl.int64)
+        q_ptrs = q_m_off + hq_i64 * stride_qh
+        q_min_tile = tl.load(Q_min_ptr + q_ptrs, mask=mask_md, other=0.0)
+        q_max_tile = tl.load(Q_max_ptr + q_ptrs, mask=mask_md, other=0.0)
+
+        qp_max = tl.maximum(q_max_tile, 0.0).to(dt)
+        qn_min = tl.minimum(q_min_tile, 0.0).to(dt)
+        qp_min = tl.maximum(q_min_tile, 0.0).to(dt)
+        qn_max = tl.minimum(q_max_tile, 0.0).to(dt)
+
+        acc = tl.dot(qp_max, tl.trans(kp_max), input_precision=DOT_PRECISION)
+        acc += tl.dot(qn_min, tl.trans(kn_min), input_precision=DOT_PRECISION)
+        acc += tl.dot(qp_min, tl.trans(kn_max), input_precision=DOT_PRECISION)
+        acc += tl.dot(qn_max, tl.trans(kp_min), input_precision=DOT_PRECISION)
+        best = tl.maximum(best, acc)
+
+    out_ptrs = (
+        Out_ptr
+        + b_i64 * stride_ob
+        + hkv_i64 * stride_oh
+        + offs_m_i64[:, None] * stride_om
+        + offs_k_i64[None, :] * stride_ok
+    )
+    tl.store(out_ptrs, best * sm_scale, mask=mask_m[:, None] & mask_k[None, :])
+
+
+def box_envelope_block_scores_gqa_triton(
+    q_min: torch.Tensor,
+    q_max: torch.Tensor,
+    k_min: torch.Tensor,
+    k_max: torch.Tensor,
+    sm_scale: float | None = None,
+) -> torch.Tensor:
+    """Compute fused GQA-max [B, H_kv, M_q, M_kv] float32 box-envelope scores via Triton."""
+    if not (q_min.is_cuda and q_max.is_cuda and k_min.is_cuda and k_max.is_cuda):
+        raise ValueError("box_envelope_block_scores_gqa_triton requires CUDA tensors.")
+    dt = q_min.dtype
+    if q_max.dtype != dt:
+        q_max = q_max.to(dt)
+    if k_min.dtype != dt:
+        k_min = k_min.to(dt)
+    if k_max.dtype != dt:
+        k_max = k_max.to(dt)
+
+    bsz, m_q, h_q, d = q_min.shape
+    m_kv, h_kv = k_min.shape[1], k_min.shape[2]
+    g = h_q // h_kv
+    scale = (1.0 / math.sqrt(d)) if sm_scale is None else float(sm_scale)
+
+    if dt == torch.float32 and d > 128:
+        from models.router import box_envelope_block_scores
+
+        return (
+            box_envelope_block_scores(q_min, q_max, k_min, k_max, sm_scale=scale)
+            .view(bsz, h_kv, g, m_q, m_kv)
+            .amax(dim=2)
+            .float()
+        )
+
+    out = torch.empty((bsz, h_kv, m_q, m_kv), device=q_min.device, dtype=torch.float32)
+    if m_q == 0 or m_kv == 0:
+        return out
+
+    block_m = 16 if (m_q <= 16 or d > 128 or (dt == torch.float32 and d >= 128)) else 32
+    block_k = 16 if (m_kv <= 16 or (dt == torch.float32 and d >= 128)) else (32 if d > 128 else 64)
+    block_d = max(16, triton.next_power_of_2(d))
+    dot_precision = "ieee" if dt == torch.float32 else "tf32"
+
+    grid = (triton.cdiv(m_q, block_m), triton.cdiv(m_kv, block_k), bsz * h_kv)
+    _box_envelope_gqa_scores_kernel[grid](
+        q_min,
+        q_max,
+        k_min,
+        k_max,
+        out,
+        m_q,
+        m_kv,
+        d,
+        scale,
+        q_min.stride(0),
+        q_min.stride(1),
+        q_min.stride(2),
+        q_min.stride(3),
+        k_min.stride(0),
+        k_min.stride(1),
+        k_min.stride(2),
+        k_min.stride(3),
+        out.stride(0),
+        out.stride(1),
+        out.stride(2),
+        out.stride(3),
+        h_kv,
+        G=g,
+        BLOCK_M=block_m,
+        BLOCK_K=block_k,
+        BLOCK_D=block_d,
+        DOT_PRECISION=dot_precision,
+        num_stages=1,
+        num_warps=4,
+    )
+    return out
+
+
+@triton.jit
+def _box_envelope_sparse_sb_gqa_kernel(
+    Q_min_ptr,
+    Q_max_ptr,
+    K_min_ptr,
+    K_max_ptr,
+    TopSB_ptr,
+    Out_ptr,
+    M_kv,
+    D,
+    sm_scale,
+    stride_qb,
+    stride_qm,
+    stride_qh,
+    stride_qd,
+    stride_kb,
+    stride_km,
+    stride_kh,
+    stride_kd,
+    stride_tb,
+    stride_th,
+    stride_tm,
+    stride_ts,
+    stride_ob,
+    stride_oh,
+    stride_om,
+    stride_oc,
+    H_kv,
+    G: tl.constexpr,
+    BLOCKS_PER_SB: tl.constexpr,
+    BLOCK_G: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    DOT_PRECISION: tl.constexpr,
+):
+    """Score only the fine blocks inside top-K0 superblocks for each query tile."""
+    m_idx = tl.program_id(0)
+    s_idx = tl.program_id(1)
+    pid_bh = tl.program_id(2)
+
+    b_idx = pid_bh // H_kv
+    h_kv = pid_bh % H_kv
+
+    b_i64 = b_idx.to(tl.int64)
+    m_i64 = m_idx.to(tl.int64)
+    s_i64 = s_idx.to(tl.int64)
+    hkv_i64 = h_kv.to(tl.int64)
+
+    sb_id = tl.load(
+        TopSB_ptr + b_i64 * stride_tb + hkv_i64 * stride_th + m_i64 * stride_tm + s_i64 * stride_ts
+    ).to(tl.int64)
+
+    offs_g = tl.arange(0, BLOCK_G)
+    offs_d = tl.arange(0, BLOCK_D)
+    mask_g = offs_g < G
+    mask_d = offs_d < D
+    mask_gd = mask_g[:, None] & mask_d[None, :]
+    hq_offs_i64 = (h_kv * G + offs_g).to(tl.int64)
+    offs_d_i64 = offs_d.to(tl.int64)
+
+    dt = Q_min_ptr.dtype.element_ty
+    q_ptrs = b_i64 * stride_qb + m_i64 * stride_qm + hq_offs_i64[:, None] * stride_qh + offs_d_i64[None, :] * stride_qd
+    q_min_g = tl.load(Q_min_ptr + q_ptrs, mask=mask_gd, other=0.0)
+    q_max_g = tl.load(Q_max_ptr + q_ptrs, mask=mask_gd, other=0.0)
+
+    qp_max = tl.maximum(q_max_g, 0.0).to(dt)
+    qn_min = tl.minimum(q_min_g, 0.0).to(dt)
+    qp_min = tl.maximum(q_min_g, 0.0).to(dt)
+    qn_max = tl.minimum(q_max_g, 0.0).to(dt)
+
+    k_base = b_i64 * stride_kb + hkv_i64 * stride_kh
+    out_base = Out_ptr + b_i64 * stride_ob + hkv_i64 * stride_oh + m_i64 * stride_om
+
+    offs_k_local = tl.arange(0, BLOCK_K)
+    for k_off in range(0, BLOCK_K * ((BLOCKS_PER_SB + BLOCK_K - 1) // BLOCK_K), BLOCK_K):
+        loc_k = k_off + offs_k_local
+        fine_k = sb_id * BLOCKS_PER_SB + loc_k.to(tl.int64)
+        mask_k = (sb_id >= 0) & (loc_k < BLOCKS_PER_SB) & (fine_k < M_kv)
+        safe_k = tl.where(mask_k, fine_k, 0)
+        mask_kd = mask_k[:, None] & mask_d[None, :]
+
+        k_ptrs = k_base + safe_k[:, None] * stride_km + offs_d_i64[None, :] * stride_kd
+        k_min_tile = tl.load(K_min_ptr + k_ptrs, mask=mask_kd, other=0.0)
+        k_max_tile = tl.load(K_max_ptr + k_ptrs, mask=mask_kd, other=0.0)
+
+        kp_max = tl.maximum(k_max_tile, 0.0).to(dt)
+        kn_min = tl.minimum(k_min_tile, 0.0).to(dt)
+        kp_min = tl.maximum(k_min_tile, 0.0).to(dt)
+        kn_max = tl.minimum(k_max_tile, 0.0).to(dt)
+
+        acc = tl.dot(qp_max, tl.trans(kp_max), input_precision=DOT_PRECISION)
+        acc += tl.dot(qn_min, tl.trans(kn_min), input_precision=DOT_PRECISION)
+        acc += tl.dot(qp_min, tl.trans(kn_max), input_precision=DOT_PRECISION)
+        acc += tl.dot(qn_max, tl.trans(kp_min), input_precision=DOT_PRECISION)
+
+        acc = tl.where(mask_g[:, None], acc, float("-inf"))
+        scores_k = tl.max(acc, axis=0) * sm_scale
+        scores_k = tl.where(mask_k, scores_k, float("-inf"))
+
+        out_c = (s_i64 * BLOCKS_PER_SB + loc_k.to(tl.int64)) * stride_oc
+        tl.store(out_base + out_c, scores_k, mask=loc_k < BLOCKS_PER_SB)
+
+
+def box_envelope_superblock_fine_gqa_triton(
+    q_min: torch.Tensor,
+    q_max: torch.Tensor,
+    k_min: torch.Tensor,
+    k_max: torch.Tensor,
+    top_sb: torch.Tensor,
+    blocks_per_sb: int,
+    sm_scale: float | None = None,
+) -> torch.Tensor:
+    """Compute [B, H_kv, M_q, K0 * blocks_per_sb] float32 scores only for `top_sb` fine blocks."""
+    if not (q_min.is_cuda and q_max.is_cuda and k_min.is_cuda and k_max.is_cuda and top_sb.is_cuda):
+        raise ValueError("box_envelope_superblock_fine_gqa_triton requires CUDA tensors.")
+    dt = q_min.dtype
+    if q_max.dtype != dt:
+        q_max = q_max.to(dt)
+    if k_min.dtype != dt:
+        k_min = k_min.to(dt)
+    if k_max.dtype != dt:
+        k_max = k_max.to(dt)
+
+    bsz, m_q, h_q, d = q_min.shape
+    m_kv, h_kv = k_min.shape[1], k_min.shape[2]
+    k0 = top_sb.shape[-1]
+    g = h_q // h_kv
+    scale = (1.0 / math.sqrt(d)) if sm_scale is None else float(sm_scale)
+
+    if dt == torch.float32 and d > 128:
+        from models.router import box_envelope_block_scores
+
+        full = (
+            box_envelope_block_scores(q_min, q_max, k_min, k_max, sm_scale=scale)
+            .view(bsz, h_kv, g, m_q, m_kv)
+            .amax(dim=2)
+            .float()
+        )
+        sb_valid = top_sb >= 0
+        cand_ids = (
+            top_sb.clamp_min(0).long().unsqueeze(-1) * blocks_per_sb
+            + torch.arange(blocks_per_sb, device=q_min.device).view(1, 1, 1, 1, blocks_per_sb)
+        )
+        in_bounds = sb_valid.unsqueeze(-1) & (cand_ids < m_kv)
+        scores = full.gather(3, cand_ids.clamp_max(max(0, m_kv - 1)).reshape(bsz, h_kv, m_q, -1))
+        return scores.masked_fill(~in_bounds.reshape(bsz, h_kv, m_q, -1), float("-inf"))
+
+    out = torch.empty(
+        (bsz, h_kv, m_q, k0 * blocks_per_sb), device=q_min.device, dtype=torch.float32
+    )
+    if m_q == 0 or m_kv == 0 or k0 == 0:
+        return out
+
+    block_g = max(16, triton.next_power_of_2(g))
+    block_k = (
+        16
+        if (dt == torch.float32 and d >= 128)
+        else (32 if d > 128 else min(64, max(16, triton.next_power_of_2(blocks_per_sb))))
+    )
+    block_d = max(16, triton.next_power_of_2(d))
+    dot_precision = "ieee" if dt == torch.float32 else "tf32"
+
+    grid = (m_q, k0, bsz * h_kv)
+    _box_envelope_sparse_sb_gqa_kernel[grid](
+        q_min,
+        q_max,
+        k_min,
+        k_max,
+        top_sb,
+        out,
+        m_kv,
+        d,
+        scale,
+        q_min.stride(0),
+        q_min.stride(1),
+        q_min.stride(2),
+        q_min.stride(3),
+        k_min.stride(0),
+        k_min.stride(1),
+        k_min.stride(2),
+        k_min.stride(3),
+        top_sb.stride(0),
+        top_sb.stride(1),
+        top_sb.stride(2),
+        top_sb.stride(3),
+        out.stride(0),
+        out.stride(1),
+        out.stride(2),
+        out.stride(3),
+        h_kv,
+        G=g,
+        BLOCKS_PER_SB=blocks_per_sb,
+        BLOCK_G=block_g,
+        BLOCK_K=block_k,
+        BLOCK_D=block_d,
+        DOT_PRECISION=dot_precision,
+        num_stages=1,
+        num_warps=4,
+    )
+    return out

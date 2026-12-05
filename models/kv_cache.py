@@ -822,7 +822,7 @@ class SSAKVCache:
     ) -> None:
         """Decay block utilities and accumulate routing mass/hits for Retrieval Heads."""
         m_cur = self.num_blocks(layer_idx)
-        if m_cur == 0:
+        if m_cur == 0 or self._is_direct_ret_map:
             return
         ret_range = self._layer_ret_range[layer_idx]
         if ret_range is not None and block_scores is not None:
@@ -894,6 +894,21 @@ class SSAKVCache:
                 k_min_out[:, :, h_idx] = self.k_min[ret_id, :, :m_cur]
                 k_max_out[:, :, h_idx] = self.k_max[ret_id, :, :m_cur]
         return k_min_out, k_max_out
+
+    def get_superblock_envelopes(
+        self, layer_idx: int
+    ) -> tuple[torch.Tensor, torch.Tensor] | tuple[None, None]:
+        """Return [B, M_0, H_kv, D] (k_min_0, k_max_0) if all heads in layer_idx are retrieval."""
+        m_cur = self.num_blocks(layer_idx)
+        ret_range = self._layer_ret_range[layer_idx]
+        if m_cur == 0 or ret_range is None:
+            return None, None
+        r0, r1 = ret_range
+        m_0 = math.ceil(m_cur / self.blocks_per_sb)
+        return (
+            self.k_min_0[r0:r1, :, :m_0].permute(1, 2, 0, 3),
+            self.k_max_0[r0:r1, :, :m_0].permute(1, 2, 0, 3),
+        )
 
     def resolve_slots(
         self,

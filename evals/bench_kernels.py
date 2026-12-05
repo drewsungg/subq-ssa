@@ -82,10 +82,18 @@ def _route_chunked(
     """Route `q` against `k` in bounded chunks to keep 1M+ routing scratch small."""
     seq_len = q.shape[1]
     if seq_len <= route_chunk_tokens:
-        return router(q, k).block_indices
+        return router(q, k, return_scores=False).block_indices
     from kernels.routing_triton import compute_block_envelopes_triton
+    from models.router import compute_superblock_envelopes
 
     k_min, k_max = compute_block_envelopes_triton(k, block_size)
+    m_kv = k_min.shape[1]
+    if m_kv > router.superblock_threshold:
+        blocks_per_sb = router.config.superblock_size // block_size
+        k_min_0, k_max_0 = compute_superblock_envelopes(k_min, k_max, blocks_per_sb)
+    else:
+        k_min_0, k_max_0 = None, None
+
     parts: list[torch.Tensor] = []
     for start in range(0, seq_len, route_chunk_tokens):
         end = min(seq_len, start + route_chunk_tokens)
@@ -96,6 +104,9 @@ def _route_chunked(
             seq_len_kv=seq_len,
             q_offset=start,
             q_block_size=block_size,
+            k_min_0=k_min_0,
+            k_max_0=k_max_0,
+            return_scores=False,
         )
         parts.append(rout.block_indices)
     return torch.cat(parts, dim=2)
@@ -112,7 +123,7 @@ def benchmark_ssa_vs_sdpa(
     n_window_blocks: int = 8,
     k_max: int = 32,
     k_max_values: Sequence[int] | None = None,
-    route_chunk_tokens: int = 4096,
+    route_chunk_tokens: int = 16384,
     dtype: torch.dtype = torch.bfloat16,
     warmup: int = 3,
     iters: int = 5,

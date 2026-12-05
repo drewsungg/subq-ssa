@@ -214,6 +214,8 @@ class SSAAttention(nn.Module):
             ssa_cache.append(cache_l_idx, k, v)
             cur_len = ssa_cache.seq_len(cache_l_idx)
             k_min, k_max = ssa_cache.get_envelopes(cache_l_idx)
+            k_min_0, k_max_0 = ssa_cache.get_superblock_envelopes(cache_l_idx)
+            need_scores = self.store_router_output or (not ssa_cache._is_direct_ret_map)
 
             rout = self.router.route_from_envelopes(
                 q,
@@ -223,8 +225,12 @@ class SSAAttention(nn.Module):
                 q_offset=q_offset,
                 q_block_size=qb,
                 duo_head_mask=self.duo_head_mask,
+                k_min_0=k_min_0,
+                k_max_0=k_max_0,
+                return_scores=need_scores,
             )
-            ssa_cache.update_utility(cache_l_idx, rout.block_indices, rout.block_scores)
+            if not ssa_cache._is_direct_ret_map:
+                ssa_cache.update_utility(cache_l_idx, rout.block_indices, rout.block_scores)
             o_sel = ssa_cache.attend(
                 cache_l_idx,
                 q,
@@ -248,7 +254,13 @@ class SSAAttention(nn.Module):
                 q_offset = 0
 
             rout = self.router(
-                q, k, v, q_offset=q_offset, q_block_size=qb, duo_head_mask=self.duo_head_mask
+                q,
+                k,
+                v,
+                q_offset=q_offset,
+                q_block_size=qb,
+                duo_head_mask=self.duo_head_mask,
+                return_scores=(self.store_router_output or self.training),
             )
             o_sel = self._run_sparse(q, k, v, rout.block_indices, q_offset, qb)
 

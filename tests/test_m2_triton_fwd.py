@@ -10,10 +10,20 @@ import torch
 import torch.nn.functional as F
 
 from kernels.reference import ssa_sparse_attention_ref
-from kernels.routing_triton import compute_block_envelopes_triton, envelope_block_scores_triton
+from kernels.routing_triton import (
+    box_envelope_block_scores_gqa_triton,
+    box_envelope_superblock_fine_gqa_triton,
+    compute_block_envelopes_triton,
+    envelope_block_scores_triton,
+)
 from kernels.ssa_fwd_triton import ssa_sparse_attention_fwd_triton
 from models.config import SSAConfig
-from models.router import HierarchicalBlockRouter, compute_block_envelopes, envelope_block_scores
+from models.router import (
+    HierarchicalBlockRouter,
+    box_envelope_block_scores,
+    compute_block_envelopes,
+    envelope_block_scores,
+)
 from tests.conftest import track_peak_vram
 
 
@@ -271,3 +281,98 @@ def test_triton_prefill_linear_vram_scaling_and_speed(cuda_device: torch.device)
             assert vram["delta_bytes"] < 512 * 1024 * 1024, (
                 f"Peak VRAM delta at N=32768 exceeded 512 MiB: {peak_mib:.1f} MiB"
             )
+
+
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
+@pytest.mark.parametrize("gqa_ratio", [1, 4, 7, 8])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_triton_box_envelope_gqa_and_2level_sparse_routing_parity(
+    head_dim: int,
+    gqa_ratio: int,
+    dtype: torch.dtype,
+    cuda_device: torch.device,
+) -> None:
+    """Verify fused GQA box-envelope & 2-level superblock-sparse Triton routing match PyTorch ref."""
+    bsz, h_kv, m_q, m_kv = 2, 2, 18, 28
+    h_q = h_kv * gqa_ratio
+    q_min = torch.randn(bsz, m_q, h_q, head_dim, device=cuda_device, dtype=dtype)
+    q_max = q_min + torch.rand_like(q_min).abs() * 0.5
+    k_min = torch.randn(bsz, m_kv, h_kv, head_dim, device=cuda_device, dtype=dtype)
+    k_max = k_min + torch.rand_like(k_min).abs() * 0.5
+
+    # 1. Full GQA box-envelope scores parity
+    ref_full = (
+        box_envelope_block_scores(q_min, q_max, k_min, k_max)
+        .view(bsz, h_kv, gqa_ratio, m_q, m_kv)
+        .amax(dim=2)
+        .float()
+    )
+    tri_full = box_envelope_block_scores_gqa_triton(q_min, q_max, k_min, k_max)
+    atol = 5e-2 if dtype == torch.bfloat16 else 1e-3
+    rtol = 2e-2 if dtype == torch.bfloat16 else 1e-3
+    assert torch.allclose(tri_full, ref_full, atol=atol, rtol=rtol)
+
+    # 2. Superblock-sparse fine-block scoring parity
+    blocks_per_sb = 4
+    k0 = 3
+    m_0 = math.ceil(m_kv / blocks_per_sb)
+    top_sb = torch.randint(0, m_0, (bsz, h_kv, m_q, k0), device=cuda_device, dtype=torch.int32)
+    top_sb[:, :, 0, -1] = -1  # exercise -1 sentinel
+
+    tri_sb = box_envelope_superblock_fine_gqa_triton(
+        q_min, q_max, k_min, k_max, top_sb, blocks_per_sb
+    )
+    for b in range(bsz):
+        for h in range(h_kv):
+            for m in range(m_q):
+                for s in range(k0):
+                    sb_id = int(top_sb[b, h, m, s].item())
+                    sl = slice(s * blocks_per_sb, (s + 1) * blocks_per_sb)
+                    if sb_id < 0:
+                        assert torch.all(tri_sb[b, h, m, sl] == float("-inf"))
+                    else:
+                        for loc in range(blocks_per_sb):
+                            fk = sb_id * blocks_per_sb + loc
+                            got = float(tri_sb[b, h, m, s * blocks_per_sb + loc].item())
+                            if fk >= m_kv:
+                                assert got == float("-inf")
+                            else:
+                                exp = float(ref_full[b, h, m, fk].item())
+                                assert abs(got - exp) <= atol + rtol * abs(exp)
+
+    # 3. End-to-end HierarchicalBlockRouter fast inference path vs standard path + needle recall
+    if head_dim == 128 and gqa_ratio == 4 and dtype == torch.bfloat16:
+        n_tok, blk_sz = 1024, 64  # 16 blocks, 4 superblocks
+        cfg = SSAConfig(
+            num_hidden_layers=1,
+            num_attention_heads=h_q,
+            num_key_value_heads=h_kv,
+            head_dim=head_dim,
+            block_size=blk_sz,
+            superblock_size=256,
+            n_sink_blocks=1,
+            n_window_blocks=2,
+            k_min=1,
+            k_max=2,
+            router_type="envelope",
+            envelope_lambda=1.0,
+            fusion_mode="unified",
+            enable_duo_attention=False,
+        )
+        router = HierarchicalBlockRouter(cfg, superblock_threshold=4, top_k_superblocks=2).to(
+            device=cuda_device, dtype=dtype
+        )
+        q = torch.randn(1, n_tok, h_q, head_dim, device=cuda_device, dtype=dtype) * 0.1
+        k = torch.randn(1, n_tok, h_kv, head_dim, device=cuda_device, dtype=dtype) * 0.1
+        needle = F.normalize(torch.randn(h_kv, head_dim, device=cuda_device, dtype=dtype), dim=-1)
+        k[:, 150] = needle * 8.0  # block 2
+        q[:, -1] = needle.repeat_interleave(gqa_ratio, dim=0) * 8.0
+
+        with torch.no_grad():
+            r_std = router(q, k, return_scores=True)
+            r_fast = router(q, k, return_scores=False)
+        assert r_std.block_scores is not None
+        assert r_fast.block_scores is None
+        assert torch.equal(r_fast.block_indices, r_std.block_indices)
+        for h in range(h_kv):
+            assert 2 in r_fast.block_indices[0, h, -1].tolist()
