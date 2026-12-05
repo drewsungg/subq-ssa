@@ -104,16 +104,13 @@ def build_common_words_prompt(
     tokenizer: Any,
     target_len: int,
     num_common: int = 3,
-    common_freq: int = 18,
+    common_freq: int = 25,
     vocab_pool: int = 160,
+    max_distractor_freq: int = 2,
     seed: int = 0,
 ) -> tuple[torch.Tensor, list[str]]:
     """Build a global frequency aggregation prompt (RULER CWE style)."""
     gen = torch.Generator(device="cpu").manual_seed(seed)
-    codewords = [f"code_{i:03d}" for i in range(vocab_pool)]
-    perm = torch.randperm(vocab_pool, generator=gen).tolist()
-    targets = [codewords[perm[i]] for i in range(num_common)]
-    distractors = [codewords[perm[i]] for i in range(num_common, vocab_pool)]
 
     query_text = (
         f"\nWhich {num_common} codewords appeared the most frequently in the list above? "
@@ -122,26 +119,32 @@ def build_common_words_prompt(
     query_ids = _encode(tokenizer, query_text)
     header_ids = _encode(tokenizer, "Codeword stream: ")
 
-    # Average ~3-4 tokens per codeword -> estimate count to fill target_len
-    sample_len = max(1, len(_encode(tokenizer, "code_000 ")))
-    est_words = max(num_common * common_freq + 20, (target_len - len(query_ids) - len(header_ids)) // sample_len)
+    # Estimate word count to fill target_len and scale distractor vocab so each distractor appears <= max_distractor_freq times
+    sample_len = max(1, len(_encode(tokenizer, "code_99999 ")))
+    budget = max(32, target_len - len(query_ids) - len(header_ids))
+    est_words = max(num_common * common_freq + 20, budget // sample_len)
+    distractor_slots = max(10, est_words - num_common * common_freq)
+    num_distractors = max(vocab_pool, math.ceil(distractor_slots / max(1, max_distractor_freq)))
+    total_vocab = num_common + num_distractors
 
-    # Distribute target words uniformly and fill rest with low-frequency distractors (<= 3 each)
+    codewords = [f"code_{i:05d}" for i in range(total_vocab)]
+    perm = torch.randperm(total_vocab, generator=gen).tolist()
+    targets = [codewords[perm[i]] for i in range(num_common)]
+    distractors = [codewords[perm[i]] for i in range(num_common, total_vocab)]
+
     word_list: list[str] = []
     for t in targets:
         word_list.extend([t] * common_freq)
 
     d_idx = 0
     while len(word_list) < est_words:
-        w = distractors[d_idx % len(distractors)]
-        word_list.append(w)
+        word_list.append(distractors[d_idx % len(distractors)])
         d_idx += 1
 
     shuf = torch.randperm(len(word_list), generator=gen).tolist()
     shuffled = [word_list[i] for i in shuf]
 
     body_ids = _encode(tokenizer, " ".join(shuffled))
-    budget = max(32, target_len - len(query_ids) - len(header_ids))
     if len(body_ids) > budget:
         body_ids = body_ids[:budget]
     tokens = header_ids + body_ids + query_ids
@@ -442,26 +445,29 @@ def run_suite_for_model(
     repo_root: Path,
     gsm8k_dir: Path | None = None,
     arc_path: Path | None = None,
+    tasks: set[str] | None = None,
 ) -> dict[str, Any]:
-    """Run all 6 capability benchmarks under `mode` ('native' or 'ssa')."""
+    """Run selected capability benchmarks under `mode` ('native' or 'ssa')."""
+    active_tasks = {"ppl", "arc", "gsm8k", "vt", "cwe", "cqa"} if tasks is None else tasks
     eos_ids = {int(tokenizer.eos_token_id)} if getattr(tokenizer, "eos_token_id", None) is not None else set()
     res: dict[str, Any] = {"mode": mode}
 
     # 1. Real-Code Perplexity (16,384 tokens)
-    code_texts = []
-    for rel in ("models/router.py", "models/kv_cache.py", "models/ssa_attention.py", "kernels/fp8_quant.py", "training/losses.py"):
-        p = repo_root / rel
-        if p.exists():
-            code_texts.append(p.read_text(encoding="utf-8"))
-    code_ids = _encode(tokenizer, "\n".join(code_texts))[:16384]
-    ppl_res = _eval_chunked_ppl(
-        model, torch.tensor([code_ids], dtype=torch.long), mode=mode, ssa_config=ssa_config, chunk_size=2048
-    )
-    res["code_ppl"] = ppl_res
-    print(f"[{mode}] Real-Code PPL (16K): ppl={ppl_res['ppl']:.4f}, nll={ppl_res['nll']:.4f}", flush=True)
+    if "ppl" in active_tasks:
+        code_texts = []
+        for rel in ("models/router.py", "models/kv_cache.py", "models/ssa_attention.py", "kernels/fp8_quant.py", "training/losses.py"):
+            p = repo_root / rel
+            if p.exists():
+                code_texts.append(p.read_text(encoding="utf-8"))
+        code_ids = _encode(tokenizer, "\n".join(code_texts))[:16384]
+        ppl_res = _eval_chunked_ppl(
+            model, torch.tensor([code_ids], dtype=torch.long), mode=mode, ssa_config=ssa_config, chunk_size=2048
+        )
+        res["code_ppl"] = ppl_res
+        print(f"[{mode}] Real-Code PPL (16K): ppl={ppl_res['ppl']:.4f}, nll={ppl_res['nll']:.4f}", flush=True)
 
     # 2. ARC-Easy (25 questions)
-    if arc_path is not None and arc_path.exists():
+    if "arc" in active_tasks and arc_path is not None and arc_path.exists():
         arc_samples = load_local_arc_samples(arc_path, num_samples=25)
         arc_hits = 0
         for s in arc_samples:
@@ -477,12 +483,13 @@ def run_suite_for_model(
         print(f"[{mode}] ARC-Easy (25): {arc_hits}/{len(arc_samples)} = {arc_hits/len(arc_samples)*100:.1f}%", flush=True)
 
     # 3. GSM8K (10 problems, 2-shot)
-    if gsm8k_dir is not None and (gsm8k_dir / "test-00000-of-00001.parquet").exists():
+    if "gsm8k" in active_tasks and gsm8k_dir is not None and (gsm8k_dir / "test-00000-of-00001.parquet").exists():
         prefix, gsm_samples = load_local_gsm8k_samples(
             gsm8k_dir / "train-00000-of-00001.parquet", gsm8k_dir / "test-00000-of-00001.parquet", num_samples=10
         )
         gsm_hits = 0
-        for s in gsm_samples:
+        misses: list[dict[str, Any]] = []
+        for idx, s in enumerate(gsm_samples):
             p_ids = torch.tensor([_encode(tokenizer, prefix + f"Question: {s['question']}\nAnswer:")], dtype=torch.long)
             pred, _ = _generate_with_mode(
                 model, p_ids, mode=mode, ssa_config=ssa_config, max_new_tokens=280, chunk_size=2048, max_cache_len=4096, stop_token_ids=eos_ids
@@ -490,83 +497,95 @@ def run_suite_for_model(
             txt = tokenizer.decode(pred[0], skip_special_tokens=True)
             txt_cut = txt.split("\nQuestion:")[0]
             ans = _extract_gsm8k_number(txt_cut)
+            ok = False
             try:
                 if ans and s["gold"] and abs(float(ans) - float(s["gold"])) < 1e-4:
+                    ok = True
                     gsm_hits += 1
             except ValueError:
                 pass
-        res["gsm8k_10"] = {"accuracy": gsm_hits / len(gsm_samples), "correct": gsm_hits, "total": len(gsm_samples)}
+            if not ok:
+                misses.append({"idx": idx, "gold": s["gold"], "pred": ans, "tail": txt_cut[-160:]})
+        res["gsm8k_10"] = {"accuracy": gsm_hits / len(gsm_samples), "correct": gsm_hits, "total": len(gsm_samples), "misses": misses}
         print(f"[{mode}] GSM8K (10): {gsm_hits}/{len(gsm_samples)} = {gsm_hits/len(gsm_samples)*100:.1f}%", flush=True)
 
     # 4. RULER Variable Tracking (4-hop) @ 32K (2 trials) & 128K (1 trial)
-    vt_rows = []
-    for ctx_len, n_trials in ((32768, 2), (131072, 1)):
-        scores, ttfts, decs, vrams = [], [], [], []
-        for t in range(n_trials):
-            p_ids, target = build_variable_tracking_prompt(tokenizer, ctx_len, num_hops=4, num_distractors=3, seed=100 + t)
-            pred, st = _generate_with_mode(
-                model, p_ids, mode=mode, ssa_config=ssa_config, max_new_tokens=16, chunk_size=4096, max_cache_len=ctx_len + 64, stop_token_ids=eos_ids
-            )
-            dec = tokenizer.decode(pred[0], skip_special_tokens=True)
-            scores.append(score_numeric_answer(dec, target))
-            ttfts.append(st["prefill_s"])
-            decs.append(st["decode_ms_per_tok"])
-            vrams.append(st["peak_vram_mib"])
-        row = {
-            "ctx_len": ctx_len,
-            "accuracy": sum(scores) / len(scores),
-            "prefill_s": sum(ttfts) / len(ttfts),
-            "decode_ms_per_tok": sum(decs) / len(decs),
-            "peak_vram_mib": max(vrams),
-        }
-        vt_rows.append(row)
-        print(f"[{mode}] VT-4hop @ {ctx_len}: acc={row['accuracy']*100:.1f}% | TTFT={row['prefill_s']:.2f}s | dec={row['decode_ms_per_tok']:.1f}ms/tok", flush=True)
-    res["variable_tracking"] = vt_rows
+    if "vt" in active_tasks:
+        vt_rows = []
+        for ctx_len, n_trials in ((32768, 2), (131072, 1)):
+            scores, ttfts, decs, vrams = [], [], [], []
+            last_dec = ""
+            for t in range(n_trials):
+                p_ids, target = build_variable_tracking_prompt(tokenizer, ctx_len, num_hops=4, num_distractors=3, seed=100 + t)
+                pred, st = _generate_with_mode(
+                    model, p_ids, mode=mode, ssa_config=ssa_config, max_new_tokens=16, chunk_size=4096, max_cache_len=ctx_len + 64, stop_token_ids=eos_ids
+                )
+                last_dec = tokenizer.decode(pred[0], skip_special_tokens=True)
+                scores.append(score_numeric_answer(last_dec, target))
+                ttfts.append(st["prefill_s"])
+                decs.append(st["decode_ms_per_tok"])
+                vrams.append(st["peak_vram_mib"])
+            row = {
+                "ctx_len": ctx_len,
+                "accuracy": sum(scores) / len(scores),
+                "prefill_s": sum(ttfts) / len(ttfts),
+                "decode_ms_per_tok": sum(decs) / len(decs),
+                "peak_vram_mib": max(vrams),
+                "sample_output": last_dec[:160],
+            }
+            vt_rows.append(row)
+            print(f"[{mode}] VT-4hop @ {ctx_len}: acc={row['accuracy']*100:.1f}% | TTFT={row['prefill_s']:.2f}s | dec={row['decode_ms_per_tok']:.1f}ms/tok", flush=True)
+        res["variable_tracking"] = vt_rows
 
     # 5. RULER Common Words Aggregation @ 32K (2 trials) & 128K (1 trial)
-    cwe_rows = []
-    for ctx_len, n_trials in ((32768, 2), (131072, 1)):
-        scores, ttfts, decs, vrams = [], [], [], []
-        for t in range(n_trials):
-            p_ids, targets = build_common_words_prompt(tokenizer, ctx_len, num_common=3, common_freq=18, seed=200 + t)
-            pred, st = _generate_with_mode(
-                model, p_ids, mode=mode, ssa_config=ssa_config, max_new_tokens=32, chunk_size=4096, max_cache_len=ctx_len + 64, stop_token_ids=eos_ids
-            )
-            dec = tokenizer.decode(pred[0], skip_special_tokens=True)
-            scores.append(score_common_words(dec, targets))
-            ttfts.append(st["prefill_s"])
-            decs.append(st["decode_ms_per_tok"])
-            vrams.append(st["peak_vram_mib"])
-        row = {
-            "ctx_len": ctx_len,
-            "recall": sum(scores) / len(scores),
-            "prefill_s": sum(ttfts) / len(ttfts),
-            "decode_ms_per_tok": sum(decs) / len(decs),
-            "peak_vram_mib": max(vrams),
-        }
-        cwe_rows.append(row)
-        print(f"[{mode}] Common-Words @ {ctx_len}: recall={row['recall']*100:.1f}% | TTFT={row['prefill_s']:.2f}s | dec={row['decode_ms_per_tok']:.1f}ms/tok", flush=True)
-    res["common_words"] = cwe_rows
+    if "cwe" in active_tasks:
+        cwe_rows = []
+        for ctx_len, n_trials in ((32768, 2), (131072, 1)):
+            scores, ttfts, decs, vrams = [], [], [], []
+            last_dec = ""
+            for t in range(n_trials):
+                p_ids, targets = build_common_words_prompt(tokenizer, ctx_len, num_common=3, common_freq=25, seed=200 + t)
+                pred, st = _generate_with_mode(
+                    model, p_ids, mode=mode, ssa_config=ssa_config, max_new_tokens=48, chunk_size=4096, max_cache_len=ctx_len + 64, stop_token_ids=eos_ids
+                )
+                last_dec = tokenizer.decode(pred[0], skip_special_tokens=True)
+                scores.append(score_common_words(last_dec, targets))
+                ttfts.append(st["prefill_s"])
+                decs.append(st["decode_ms_per_tok"])
+                vrams.append(st["peak_vram_mib"])
+            row = {
+                "ctx_len": ctx_len,
+                "recall": sum(scores) / len(scores),
+                "prefill_s": sum(ttfts) / len(ttfts),
+                "decode_ms_per_tok": sum(decs) / len(decs),
+                "peak_vram_mib": max(vrams),
+                "sample_output": last_dec[:160],
+            }
+            cwe_rows.append(row)
+            print(f"[{mode}] Common-Words @ {ctx_len}: recall={row['recall']*100:.1f}% | TTFT={row['prefill_s']:.2f}s | dec={row['decode_ms_per_tok']:.1f}ms/tok", flush=True)
+        res["common_words"] = cwe_rows
 
     # 6. Real-Codebase Multi-Fact QA @ 32K & 128K
-    cqa_rows = []
-    for ctx_len in (32768, 131072):
-        p_ids, qa_targets = build_codebase_qa_prompt(tokenizer, repo_root, ctx_len, seed=300)
-        pred, st = _generate_with_mode(
-            model, p_ids, mode=mode, ssa_config=ssa_config, max_new_tokens=48, chunk_size=4096, max_cache_len=ctx_len + 128, stop_token_ids=eos_ids
-        )
-        dec = tokenizer.decode(pred[0], skip_special_tokens=True)
-        sc = score_codebase_qa(dec, qa_targets)
-        row = {
-            "ctx_len": ctx_len,
-            "accuracy": sc,
-            "prefill_s": st["prefill_s"],
-            "decode_ms_per_tok": st["decode_ms_per_tok"],
-            "peak_vram_mib": st["peak_vram_mib"],
-        }
-        cqa_rows.append(row)
-        print(f"[{mode}] Codebase-QA @ {ctx_len}: acc={sc*100:.1f}% | TTFT={row['prefill_s']:.2f}s | dec={row['decode_ms_per_tok']:.1f}ms/tok", flush=True)
-    res["codebase_qa"] = cqa_rows
+    if "cqa" in active_tasks:
+        cqa_rows = []
+        for ctx_len in (32768, 131072):
+            p_ids, qa_targets = build_codebase_qa_prompt(tokenizer, repo_root, ctx_len, seed=300)
+            pred, st = _generate_with_mode(
+                model, p_ids, mode=mode, ssa_config=ssa_config, max_new_tokens=48, chunk_size=4096, max_cache_len=ctx_len + 128, stop_token_ids=eos_ids
+            )
+            dec = tokenizer.decode(pred[0], skip_special_tokens=True)
+            sc = score_codebase_qa(dec, qa_targets)
+            row = {
+                "ctx_len": ctx_len,
+                "accuracy": sc,
+                "prefill_s": st["prefill_s"],
+                "decode_ms_per_tok": st["decode_ms_per_tok"],
+                "peak_vram_mib": st["peak_vram_mib"],
+                "sample_output": dec[:160],
+            }
+            cqa_rows.append(row)
+            print(f"[{mode}] Codebase-QA @ {ctx_len}: acc={sc*100:.1f}% | TTFT={row['prefill_s']:.2f}s | dec={row['decode_ms_per_tok']:.1f}ms/tok", flush=True)
+        res["codebase_qa"] = cqa_rows
     return res
 
 
@@ -574,23 +593,26 @@ def format_comparison_markdown(native_res: dict[str, Any], ssa_res: dict[str, An
     lines = [
         "| Benchmark | Native Qwen4-35B-FP8 | Qwen4-35B-FP8 + Open-SSA | Speedup / Delta |",
         "| :--- | :--- | :--- | :--- |",
-        f"| Real-Code PPL (16K) | {native_res['code_ppl']['ppl']:.4f} | {ssa_res['code_ppl']['ppl']:.4f} | ratio={ssa_res['code_ppl']['ppl']/native_res['code_ppl']['ppl']:.4f} |",
     ]
+    if "code_ppl" in native_res and "code_ppl" in ssa_res:
+        lines.append(
+            f"| Real-Code PPL (16K) | {native_res['code_ppl']['ppl']:.4f} | {ssa_res['code_ppl']['ppl']:.4f} | ratio={ssa_res['code_ppl']['ppl']/native_res['code_ppl']['ppl']:.4f} |"
+        )
     if "arc_easy_25" in native_res and "arc_easy_25" in ssa_res:
         na, sa = native_res["arc_easy_25"]["accuracy"] * 100, ssa_res["arc_easy_25"]["accuracy"] * 100
         lines.append(f"| ARC-Easy (25) | {na:.1f}% | {sa:.1f}% | {sa - na:+.1f}% |")
     if "gsm8k_10" in native_res and "gsm8k_10" in ssa_res:
         ng, sg = native_res["gsm8k_10"]["accuracy"] * 100, ssa_res["gsm8k_10"]["accuracy"] * 100
         lines.append(f"| GSM8K (10, 2-shot) | {ng:.1f}% | {sg:.1f}% | {sg - ng:+.1f}% |")
-    for n_r, s_r in zip(native_res["variable_tracking"], ssa_res["variable_tracking"]):
+    for n_r, s_r in zip(native_res.get("variable_tracking", []), ssa_res.get("variable_tracking", [])):
         lines.append(
             f"| VT 4-hop @ {n_r['ctx_len']} | {n_r['accuracy']*100:.1f}% ({n_r['prefill_s']:.1f}s) | {s_r['accuracy']*100:.1f}% ({s_r['prefill_s']:.1f}s) | {n_r['prefill_s']/max(0.01, s_r['prefill_s']):.2f}x TTFT |"
         )
-    for n_r, s_r in zip(native_res["common_words"], ssa_res["common_words"]):
+    for n_r, s_r in zip(native_res.get("common_words", []), ssa_res.get("common_words", [])):
         lines.append(
             f"| Common-Words @ {n_r['ctx_len']} | {n_r['recall']*100:.1f}% ({n_r['prefill_s']:.1f}s) | {s_r['recall']*100:.1f}% ({s_r['prefill_s']:.1f}s) | {n_r['prefill_s']/max(0.01, s_r['prefill_s']):.2f}x TTFT |"
         )
-    for n_r, s_r in zip(native_res["codebase_qa"], ssa_res["codebase_qa"]):
+    for n_r, s_r in zip(native_res.get("codebase_qa", []), ssa_res.get("codebase_qa", [])):
         lines.append(
             f"| Codebase-QA @ {n_r['ctx_len']} | {n_r['accuracy']*100:.1f}% ({n_r['prefill_s']:.1f}s) | {s_r['accuracy']*100:.1f}% ({s_r['prefill_s']:.1f}s) | {n_r['prefill_s']/max(0.01, s_r['prefill_s']):.2f}x TTFT |"
         )
@@ -603,11 +625,19 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--tokenizer-path", type=str, required=True)
     parser.add_argument("--gsm8k-dir", type=str, default=None)
     parser.add_argument("--arc-path", type=str, default=None)
+    parser.add_argument("--tasks", type=str, default="all", help="Comma-separated tasks or 'all'.")
+    parser.add_argument("--bf16-recent-blocks", type=int, default=32)
     parser.add_argument("--output-json", type=str, default="runs/qwen4_hard_eval.json")
     parser.add_argument("--output-md", type=str, default="runs/qwen4_hard_eval.md")
     args = parser.parse_args(argv)
 
     from transformers import AutoTokenizer, Qwen4MoeForConditionalGeneration
+
+    tasks: set[str] | None = (
+        None
+        if args.tasks.strip().lower() == "all"
+        else {t.strip().lower() for t in args.tasks.split(",") if t.strip()}
+    )
 
     repo_root = Path(__file__).resolve().parents[1]
     tokenizer = AutoTokenizer.from_pretrained(args.tokenizer_path, local_files_only=True)
@@ -620,7 +650,7 @@ def main(argv: list[str] | None = None) -> None:
     arc_p = Path(args.arc_path) if args.arc_path else None
 
     native_res = run_suite_for_model(
-        model, tokenizer, mode="native", ssa_config=None, repo_root=repo_root, gsm8k_dir=gsm_dir, arc_path=arc_p
+        model, tokenizer, mode="native", ssa_config=None, repo_root=repo_root, gsm8k_dir=gsm_dir, arc_path=arc_p, tasks=tasks
     )
 
     ssa_cfg = SSAConfig(
@@ -642,13 +672,14 @@ def main(argv: list[str] | None = None) -> None:
         kv_dtype="fp8",
         kv_backend="unified_zero_copy",
         gpu_hot_blocks_per_head=512,
+        bf16_recent_blocks=args.bf16_recent_blocks,
         max_context_length=262_144,
     )
     patch_hf_model_with_ssa(model, ssa_cfg, apply_yarn=False)
     assert getattr(model, "_ssa_num_layers", 0) == 10
 
     ssa_res = run_suite_for_model(
-        model, tokenizer, mode="ssa", ssa_config=ssa_cfg, repo_root=repo_root, gsm8k_dir=gsm_dir, arc_path=arc_p
+        model, tokenizer, mode="ssa", ssa_config=ssa_cfg, repo_root=repo_root, gsm8k_dir=gsm_dir, arc_path=arc_p, tasks=tasks
     )
 
     md = format_comparison_markdown(native_res, ssa_res)

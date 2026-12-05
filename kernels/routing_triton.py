@@ -34,14 +34,20 @@ def _block_envelopes_kernel(
     b_idx = pid_bh // H_kv
     h_idx = pid_bh % H_kv
 
+    m_i64 = m_idx.to(tl.int64)
+    b_i64 = b_idx.to(tl.int64)
+    h_i64 = h_idx.to(tl.int64)
+
     offs_n = m_idx * BLOCK_N + tl.arange(0, BLOCK_N)
     offs_d = tl.arange(0, BLOCK_D)
+    offs_n_i64 = offs_n.to(tl.int64)
+    offs_d_i64 = offs_d.to(tl.int64)
     mask_d = offs_d < D
     mask_n = offs_n < N_kv
     mask = mask_n[:, None] & mask_d[None, :]
 
-    k_base = K_ptr + b_idx * stride_kb + h_idx * stride_kh
-    k_ptrs = k_base + offs_n[:, None] * stride_kn + offs_d[None, :] * stride_kd
+    k_base = K_ptr + b_i64 * stride_kb + h_i64 * stride_kh
+    k_ptrs = k_base + offs_n_i64[:, None] * stride_kn + offs_d_i64[None, :] * stride_kd
     k_vals = tl.load(k_ptrs, mask=mask, other=0.0).to(tl.float32)
 
     k_for_min = tl.where(mask, k_vals, float("inf"))
@@ -50,7 +56,7 @@ def _block_envelopes_kernel(
     k_min = tl.min(k_for_min, axis=0)
     k_max = tl.max(k_for_max, axis=0)
 
-    out_off = b_idx * stride_ob + m_idx * stride_om + h_idx * stride_oh + offs_d * stride_od
+    out_off = b_i64 * stride_ob + m_i64 * stride_om + h_i64 * stride_oh + offs_d_i64 * stride_od
     tl.store(K_min_ptr + out_off, k_min.to(K_min_ptr.dtype.element_ty), mask=mask_d)
     tl.store(K_max_ptr + out_off, k_max.to(K_max_ptr.dtype.element_ty), mask=mask_d)
 
@@ -129,9 +135,16 @@ def _envelope_scores_kernel(
     h_q = pid_bh % H_q
     h_kv = h_q // G
 
+    b_i64 = b_idx.to(tl.int64)
+    hq_i64 = h_q.to(tl.int64)
+    hkv_i64 = h_kv.to(tl.int64)
+
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_k = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
     offs_d = tl.arange(0, BLOCK_D)
+    offs_m_i64 = offs_m.to(tl.int64)
+    offs_k_i64 = offs_k.to(tl.int64)
+    offs_d_i64 = offs_d.to(tl.int64)
 
     mask_m = offs_m < N_q
     mask_k = offs_k < M_kv
@@ -139,17 +152,17 @@ def _envelope_scores_kernel(
 
     q_ptrs = (
         Q_ptr
-        + b_idx * stride_qb
-        + h_q * stride_qh
-        + offs_m[:, None] * stride_qn
-        + offs_d[None, :] * stride_qd
+        + b_i64 * stride_qb
+        + hq_i64 * stride_qh
+        + offs_m_i64[:, None] * stride_qn
+        + offs_d_i64[None, :] * stride_qd
     )
     q_tile = tl.load(q_ptrs, mask=mask_m[:, None] & mask_d[None, :], other=0.0)
     q_pos = tl.maximum(q_tile, 0.0).to(q_tile.dtype)
     q_neg = tl.minimum(q_tile, 0.0).to(q_tile.dtype)
 
-    k_base_off = b_idx * stride_kb + h_kv * stride_kh
-    k_ptrs_off = offs_k[:, None] * stride_km + offs_d[None, :] * stride_kd
+    k_base_off = b_i64 * stride_kb + hkv_i64 * stride_kh
+    k_ptrs_off = offs_k_i64[:, None] * stride_km + offs_d_i64[None, :] * stride_kd
     mask_kd = mask_k[:, None] & mask_d[None, :]
 
     k_max_tile = tl.load(K_max_ptr + k_base_off + k_ptrs_off, mask=mask_kd, other=0.0)
@@ -162,10 +175,10 @@ def _envelope_scores_kernel(
 
     out_ptrs = (
         Out_ptr
-        + b_idx * stride_ob
-        + h_q * stride_oh
-        + offs_m[:, None] * stride_on
-        + offs_k[None, :] * stride_om
+        + b_i64 * stride_ob
+        + hq_i64 * stride_oh
+        + offs_m_i64[:, None] * stride_on
+        + offs_k_i64[None, :] * stride_om
     )
     tl.store(out_ptrs, acc, mask=mask_m[:, None] & mask_k[None, :])
 

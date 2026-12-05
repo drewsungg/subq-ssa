@@ -37,6 +37,7 @@ class SSAConfig:
     kv_dtype: Literal["bf16", "fp8", "int4"] = "fp8"
     kv_backend: Literal["auto", "unified_zero_copy", "offload_lossless", "evict_sublinear"] = "auto"
     gpu_hot_blocks_per_head: int = 512
+    bf16_recent_blocks: int = 0
     max_context_length: int = 4_194_304
 
     def __post_init__(self) -> None:
@@ -60,6 +61,8 @@ class SSAConfig:
             raise ValueError(f"envelope_lambda ({self.envelope_lambda}) must be in [0.0, 1.0].")
         if not (0.0 < self.nucleus_tau <= 1.0):
             raise ValueError(f"nucleus_tau ({self.nucleus_tau}) must be in (0.0, 1.0].")
+        if self.bf16_recent_blocks < 0:
+            raise ValueError(f"bf16_recent_blocks ({self.bf16_recent_blocks}) must be >= 0.")
 
     @property
     def gqa_group_size(self) -> int:

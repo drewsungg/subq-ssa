@@ -392,6 +392,30 @@ def test_hard_benchmark_prompts_and_scorers() -> None:
     assert score_common_words(", ".join(cwe_tgts), cwe_tgts) == 1.0
     assert score_common_words(cwe_tgts[0], cwe_tgts) == pytest.approx(1.0 / 3.0)
 
+    # Verify 4096-token CWE prompt preserves strong target vs distractor frequency separation
+    class _WordTok:
+        def __init__(self) -> None:
+            self.vocab: dict[str, int] = {}
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            return [self.vocab.setdefault(w, len(self.vocab) + 1) for w in text.split()]
+
+    wtok = _WordTok()
+    cwe_4k_ids, cwe_4k_tgts = build_common_words_prompt(
+        wtok, target_len=4096, num_common=3, common_freq=25, seed=5
+    )
+    inv_vocab = {v: k for k, v in wtok.vocab.items()}
+    counts: dict[str, int] = {}
+    for tid in cwe_4k_ids[0].tolist():
+        w = inv_vocab[tid]
+        if w.startswith("code_"):
+            counts[w] = counts.get(w, 0) + 1
+    for t in cwe_4k_tgts:
+        assert counts.get(t, 0) >= 15
+    for w, c in counts.items():
+        if w not in cwe_4k_tgts:
+            assert c <= 2
+
     repo_root = Path(__file__).resolve().parents[1]
     cqa_ids, cqa_tgts = build_codebase_qa_prompt(tok, repo_root, target_len=1024, seed=3)
     assert cqa_ids.ndim == 2 and len(cqa_tgts) == 4

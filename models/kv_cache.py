@@ -188,6 +188,35 @@ class SSAKVCache:
             dtype=torch.bfloat16,
         )
 
+        # Optional hybrid lossless BF16 sink + recent-window ring buffer when kv_dtype == "fp8"
+        self.bf16_recent_blocks = config.bf16_recent_blocks if self.is_fp8 else 0
+        self.bf16_sink_blocks = config.n_sink_blocks if self.bf16_recent_blocks > 0 else 0
+        if self.bf16_recent_blocks > 0:
+            self._bf16_slots_per_head = self.bf16_sink_blocks + self.bf16_recent_blocks
+            total_bf16 = (
+                self.num_layers * self.batch_size * self.h_kv * self._bf16_slots_per_head
+            )
+            self.bf16_k_pool: torch.Tensor | None = torch.zeros(
+                (total_bf16, self.block_size, self.head_dim),
+                device=self.device,
+                dtype=torch.bfloat16,
+            )
+            self.bf16_v_pool: torch.Tensor | None = torch.zeros_like(self.bf16_k_pool)
+            bf16_bases = (
+                torch.arange(
+                    self.num_layers * self.batch_size * self.h_kv,
+                    device=self.device,
+                    dtype=torch.int32,
+                ).view(self.num_layers, self.batch_size, self.h_kv)
+                * self._bf16_slots_per_head
+            )
+            self._bf16_base_gpu: torch.Tensor | None = bf16_bases
+        else:
+            self._bf16_slots_per_head = 0
+            self.bf16_k_pool = None
+            self.bf16_v_pool = None
+            self._bf16_base_gpu = None
+
         # Tier 2: Always-GPU-resident 2-level routing index (Retrieval Heads only)
         self.allocate_landmarks = (
             (config.fusion_mode == "gated_tripath" or self.backend == "evict_sublinear")
@@ -547,6 +576,36 @@ class SSAKVCache:
             # [B, H_kv, m_touch, block_size, D]
             touched_k = torch.stack(blk_k_list, dim=2)
             touched_v = torch.stack(blk_v_list, dim=2)
+
+        # Mirror sink + recent blocks in lossless BF16 ring buffer when enabled
+        if self.bf16_k_pool is not None:
+            assert self.bf16_v_pool is not None and self._bf16_base_gpu is not None
+            s_cnt = self.bf16_sink_blocks
+            r_cnt = self.bf16_recent_blocks
+            base_l = self._bf16_base_gpu[layer_idx].to(torch.int64).unsqueeze(-1)
+            if first_blk < s_cnt:
+                s_end = min(last_blk + 1, s_cnt)
+                m_s = s_end - first_blk
+                s_blks = torch.arange(first_blk, s_end, device=self.device, dtype=torch.int64)
+                s_slots = (base_l + s_blks.view(1, 1, m_s)).reshape(-1)
+                self.bf16_k_pool[s_slots] = touched_k[:, :, :m_s].reshape(
+                    -1, self.block_size, self.head_dim
+                )
+                self.bf16_v_pool[s_slots] = touched_v[:, :, :m_s].reshape(
+                    -1, self.block_size, self.head_dim
+                )
+            r_start = max(first_blk, s_cnt, last_blk + 1 - r_cnt)
+            if r_start <= last_blk:
+                m_r = last_blk + 1 - r_start
+                off = r_start - first_blk
+                r_blks = torch.arange(r_start, last_blk + 1, device=self.device, dtype=torch.int64)
+                r_slots = (base_l + s_cnt + (r_blks % r_cnt).view(1, 1, m_r)).reshape(-1)
+                self.bf16_k_pool[r_slots] = touched_k[:, :, off : off + m_r].reshape(
+                    -1, self.block_size, self.head_dim
+                )
+                self.bf16_v_pool[r_slots] = touched_v[:, :, off : off + m_r].reshape(
+                    -1, self.block_size, self.head_dim
+                )
 
         # Pre-quantize all touched blocks in one batched Triton call, then store
         # block-by-block so any eviction during large chunked prefill offloads
@@ -950,6 +1009,62 @@ class SSAKVCache:
 
         return slots
 
+    def _run_paged_attn(
+        self,
+        q: torch.Tensor,
+        k_pool: torch.Tensor,
+        v_pool: torch.Tensor,
+        slot_indices: torch.Tensor,
+        logical_block_indices: torch.Tensor,
+        cur_seq_len: int,
+        k_scales: torch.Tensor | None,
+        v_scales: torch.Tensor | None,
+        causal: bool,
+        q_offset: int,
+        q_block_size: int | None,
+        return_lse: bool,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if self.device.type == "cuda":
+            return ssa_paged_attention_fwd_triton(
+                q,
+                k_pool,
+                v_pool,
+                slot_indices,
+                logical_block_indices,
+                seq_len=cur_seq_len,
+                block_size=self.block_size,
+                k_scales=k_scales,
+                v_scales=v_scales,
+                causal=causal,
+                q_offset=q_offset,
+                q_block_size=q_block_size,
+                return_lse=return_lse,
+            )
+        return ssa_paged_attention_ref(
+            q,
+            k_pool,
+            v_pool,
+            slot_indices,
+            logical_block_indices,
+            seq_len=cur_seq_len,
+            block_size=self.block_size,
+            k_scales=k_scales,
+            v_scales=v_scales,
+            causal=causal,
+            q_offset=q_offset,
+            q_block_size=q_block_size,
+            return_lse=return_lse,
+        )
+
+    def _map_bf16_slots(self, layer_idx: int, log_idx: torch.Tensor) -> torch.Tensor:
+        assert self._bf16_base_gpu is not None
+        base = self._bf16_base_gpu[layer_idx].view(self.batch_size, self.h_kv, 1, 1)
+        s_cnt = self.bf16_sink_blocks
+        r_cnt = self.bf16_recent_blocks
+        safe = log_idx.clamp_min(0)
+        slot = torch.where(safe < s_cnt, base + safe, base + s_cnt + (safe % r_cnt))
+        return torch.where(log_idx >= 0, slot, -1).to(torch.int32)
+
     def attend(
         self,
         layer_idx: int,
@@ -964,38 +1079,107 @@ class SSAKVCache:
         cur_seq_len = self._seq_lens[layer_idx]
         if q_offset is None:
             q_offset = max(0, cur_seq_len - q.shape[1])
-        slot_indices = self.resolve_slots(layer_idx, logical_block_indices)
 
-        if self.device.type == "cuda":
-            return ssa_paged_attention_fwd_triton(
+        if self.bf16_k_pool is not None:
+            assert self.bf16_v_pool is not None
+            m_cur = self.num_blocks(layer_idx)
+            s_cnt = self.bf16_sink_blocks
+            r_cnt = self.bf16_recent_blocks
+            if m_cur <= s_cnt + r_cnt:
+                rec_slots = self._map_bf16_slots(layer_idx, logical_block_indices)
+                return self._run_paged_attn(
+                    q,
+                    self.bf16_k_pool,
+                    self.bf16_v_pool,
+                    rec_slots,
+                    logical_block_indices,
+                    cur_seq_len,
+                    None,
+                    None,
+                    causal,
+                    q_offset,
+                    q_block_size,
+                    return_lse,
+                )
+
+            recent_start = max(s_cnt, m_cur - r_cnt)
+            is_bf16 = (logical_block_indices >= 0) & (
+                (logical_block_indices < s_cnt) | (logical_block_indices >= recent_start)
+            )
+            is_far = (logical_block_indices >= 0) & (~is_bf16)
+
+            inf_blk = 1 << 30
+            far_sorted = torch.where(is_far, logical_block_indices, inf_blk).sort(dim=-1).values
+            far_logical = torch.where(far_sorted < inf_blk, far_sorted, -1).to(torch.int32)
+            k_rec = min(logical_block_indices.shape[-1], s_cnt + r_cnt)
+            rec_vals = torch.where(is_bf16, logical_block_indices, inf_blk).topk(
+                k_rec, dim=-1, largest=False
+            ).values
+            rec_logical = torch.where(rec_vals < inf_blk, rec_vals, -1).to(torch.int32)
+
+            far_slots = self.resolve_slots(layer_idx, far_logical)
+            rec_slots = self._map_bf16_slots(layer_idx, rec_logical)
+
+            o_far, lse_far = self._run_paged_attn(
                 q,
                 self.k_pool,
                 self.v_pool,
-                slot_indices,
-                logical_block_indices,
-                seq_len=cur_seq_len,
-                block_size=self.block_size,
-                k_scales=self.k_scales,
-                v_scales=self.v_scales,
-                causal=causal,
-                q_offset=q_offset,
-                q_block_size=q_block_size,
-                return_lse=return_lse,
+                far_slots,
+                far_logical,
+                cur_seq_len,
+                self.k_scales,
+                self.v_scales,
+                causal,
+                q_offset,
+                q_block_size,
+                True,
             )
-        return ssa_paged_attention_ref(
+            o_rec, lse_rec = self._run_paged_attn(
+                q,
+                self.bf16_k_pool,
+                self.bf16_v_pool,
+                rec_slots,
+                rec_logical,
+                cur_seq_len,
+                None,
+                None,
+                causal,
+                q_offset,
+                q_block_size,
+                True,
+            )
+
+            # Exact fp32 online-softmax merge across disjoint far & recent block sets
+            lse_stack = torch.stack([lse_far, lse_rec], dim=0)  # [2, B, H_q, N_q]
+            valid = torch.isfinite(lse_stack)
+            any_valid = valid.any(dim=0, keepdim=True)
+            max_lse = torch.where(valid, lse_stack, float("-inf")).amax(dim=0, keepdim=True)
+            safe_max = torch.where(any_valid, max_lse, 0.0)
+            weights = torch.where(valid, torch.exp(lse_stack - safe_max), 0.0)
+            sum_w = weights.sum(dim=0, keepdim=True)
+            safe_sum_w = torch.where(any_valid, sum_w, 1.0)
+            w_far = (weights[0] / safe_sum_w[0]).permute(0, 2, 1).unsqueeze(-1)
+            w_rec = (weights[1] / safe_sum_w[0]).permute(0, 2, 1).unsqueeze(-1)
+            out = (o_far.float() * w_far + o_rec.float() * w_rec).to(q.dtype)
+            lse = torch.where(
+                any_valid[0], safe_max[0] + torch.log(safe_sum_w[0]), float("-inf")
+            )
+            return (out, lse) if return_lse else out
+
+        slot_indices = self.resolve_slots(layer_idx, logical_block_indices)
+        return self._run_paged_attn(
             q,
             self.k_pool,
             self.v_pool,
             slot_indices,
             logical_block_indices,
-            seq_len=cur_seq_len,
-            block_size=self.block_size,
-            k_scales=self.k_scales,
-            v_scales=self.v_scales,
-            causal=causal,
-            q_offset=q_offset,
-            q_block_size=q_block_size,
-            return_lse=return_lse,
+            cur_seq_len,
+            self.k_scales,
+            self.v_scales,
+            causal,
+            q_offset,
+            q_block_size,
+            return_lse,
         )
 
     def memory_stats(self) -> dict[str, int]:
@@ -1010,6 +1194,8 @@ class SSAKVCache:
             + _nbytes(self.v_scales)
             + _nbytes(self.tail_k_buf)
             + _nbytes(self.tail_v_buf)
+            + _nbytes(self.bf16_k_pool)
+            + _nbytes(self.bf16_v_pool)
         )
         index_bytes = (
             _nbytes(self.k_min)

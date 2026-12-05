@@ -341,3 +341,126 @@ def test_sublinear_vram_stress_1m_and_4m_tokens(cuda_device: torch.device) -> No
                 assert actual_gib < cap_4m_gib, (
                     f"{profile_name} @ 4M exceeded {cap_4m_gib} GiB: {actual_gib:.2f} GiB"
                 )
+
+
+def test_fp8_with_bf16_sink_and_recent_window_parity(cuda_device: torch.device) -> None:
+    """Verify hybrid BF16 sink+recent window gives lossless short-context & accurate long-context parity."""
+    bsz, h_q, h_kv, d, blk_sz = 1, 8, 2, 128, 64
+
+    # 1. Short context (seq_len=512, 8 blocks <= sink(1) + recent(8)): Fast Path 1 matches exact BF16
+    seq_short = 512
+    cfg_short = SSAConfig(
+        num_hidden_layers=1,
+        num_attention_heads=h_q,
+        num_key_value_heads=h_kv,
+        head_dim=d,
+        block_size=blk_sz,
+        superblock_size=256,
+        n_sink_blocks=1,
+        n_window_blocks=2,
+        k_min=1,
+        k_max=4,
+        router_type="envelope",
+        envelope_lambda=1.0,
+        fusion_mode="unified",
+        kv_dtype="fp8",
+        kv_backend="unified_zero_copy",
+        bf16_recent_blocks=8,
+        enable_duo_attention=False,
+    )
+    router_s = HierarchicalBlockRouter(cfg_short).to(device=cuda_device, dtype=torch.bfloat16)
+    cache_s = SSAKVCache(cfg_short, batch_size=bsz, device=cuda_device, max_seq_len=seq_short)
+
+    q_s = torch.randn(bsz, seq_short, h_q, d, device=cuda_device, dtype=torch.bfloat16)
+    k_s = torch.randn(bsz, seq_short, h_kv, d, device=cuda_device, dtype=torch.bfloat16)
+    v_s = torch.randn(bsz, seq_short, h_kv, d, device=cuda_device, dtype=torch.bfloat16)
+
+    with torch.no_grad():
+        cache_s.append(0, k_s, v_s)
+        rout_s = router_s(q_s, k_s, v_s)
+        o_ref_s = ssa_sparse_attention_ref(q_s, k_s, v_s, rout_s.block_indices, blk_sz, causal=True)
+        o_hyb_s = cache_s.attend(0, q_s, rout_s.block_indices)
+        assert torch.allclose(o_hyb_s, o_ref_s, atol=1e-2, rtol=1e-2)
+        assert F.cosine_similarity(o_hyb_s.float().flatten(), o_ref_s.float().flatten(), dim=0) > 0.9999
+
+        rout_dec_s = router_s(q_s[:, -1:], k_s, v_s, q_offset=seq_short - 1)
+        o_dec_ref_s = ssa_sparse_attention_ref(
+            q_s[:, -1:], k_s, v_s, rout_dec_s.block_indices, blk_sz, causal=True, q_offset=seq_short - 1
+        )
+        o_dec_hyb_s = cache_s.attend(0, q_s[:, -1:], rout_dec_s.block_indices, q_offset=seq_short - 1)
+        assert torch.allclose(o_dec_hyb_s, o_dec_ref_s, atol=1e-2, rtol=1e-2)
+
+    # 2. Long context (seq_len=1000, 16 blocks > sink(1) + recent(4)): Fast Path 2 chunked prefill + decode
+    seq_long = 1000
+    cfg_long = SSAConfig(
+        num_hidden_layers=1,
+        num_attention_heads=h_q,
+        num_key_value_heads=h_kv,
+        head_dim=d,
+        block_size=blk_sz,
+        superblock_size=256,
+        n_sink_blocks=1,
+        n_window_blocks=2,
+        k_min=1,
+        k_max=4,
+        router_type="envelope",
+        envelope_lambda=1.0,
+        fusion_mode="unified",
+        kv_dtype="fp8",
+        kv_backend="unified_zero_copy",
+        bf16_recent_blocks=4,
+        enable_duo_attention=False,
+    )
+    router_l = HierarchicalBlockRouter(cfg_long).to(device=cuda_device, dtype=torch.bfloat16)
+    cache_l = SSAKVCache(cfg_long, batch_size=bsz, device=cuda_device, max_seq_len=seq_long)
+    cache_fp8 = SSAKVCache(
+        SSAConfig(
+            num_hidden_layers=1,
+            num_attention_heads=h_q,
+            num_key_value_heads=h_kv,
+            head_dim=d,
+            block_size=blk_sz,
+            superblock_size=256,
+            n_sink_blocks=1,
+            n_window_blocks=2,
+            k_min=1,
+            k_max=4,
+            router_type="envelope",
+            envelope_lambda=1.0,
+            fusion_mode="unified",
+            kv_dtype="fp8",
+            kv_backend="unified_zero_copy",
+            bf16_recent_blocks=0,
+            enable_duo_attention=False,
+        ),
+        batch_size=bsz,
+        device=cuda_device,
+        max_seq_len=seq_long,
+    )
+
+    q_l = torch.randn(bsz, seq_long, h_q, d, device=cuda_device, dtype=torch.bfloat16)
+    k_l = torch.randn(bsz, seq_long, h_kv, d, device=cuda_device, dtype=torch.bfloat16)
+    v_l = torch.randn(bsz, seq_long, h_kv, d, device=cuda_device, dtype=torch.bfloat16)
+
+    with torch.no_grad():
+        for start in range(0, seq_long - 5, 320):
+            end = min(seq_long - 5, start + 320)
+            cache_l.append(0, k_l[:, start:end], v_l[:, start:end])
+            cache_fp8.append(0, k_l[:, start:end], v_l[:, start:end])
+        for t in range(seq_long - 5, seq_long):
+            cache_l.append(0, k_l[:, t : t + 1], v_l[:, t : t + 1])
+            cache_fp8.append(0, k_l[:, t : t + 1], v_l[:, t : t + 1])
+
+        rout_l = router_l(q_l[:, -1:], k_l, v_l, q_offset=seq_long - 1)
+        o_ref_l = ssa_sparse_attention_ref(
+            q_l[:, -1:], k_l, v_l, rout_l.block_indices, blk_sz, causal=True, q_offset=seq_long - 1
+        )
+        o_hyb_l = cache_l.attend(0, q_l[:, -1:], rout_l.block_indices, q_offset=seq_long - 1)
+        o_fp8_l = cache_fp8.attend(0, q_l[:, -1:], rout_l.block_indices, q_offset=seq_long - 1)
+
+        assert torch.isfinite(o_hyb_l).all()
+        cos_hyb = F.cosine_similarity(o_hyb_l.float().flatten(), o_ref_l.float().flatten(), dim=0)
+        assert cos_hyb > 0.999
+        err_hyb = (o_hyb_l.float() - o_ref_l.float()).abs().mean().item()
+        err_fp8 = (o_fp8_l.float() - o_ref_l.float()).abs().mean().item()
+        assert err_hyb <= err_fp8 + 1e-3

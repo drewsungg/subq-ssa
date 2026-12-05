@@ -103,49 +103,59 @@ def _ssa_prefill_fwd_kernel(
     h_q = pid_bh % H_q
     h_kv = h_q // G
 
+    b_i64 = b_idx.to(tl.int64)
+    hq_i64 = h_q.to(tl.int64)
+    hkv_i64 = h_kv.to(tl.int64)
+
     q_start = pid_m * BLOCK_M
     route_m = q_start // Q_BLOCK_SIZE
+    route_m_i64 = route_m.to(tl.int64)
 
     offs_m = q_start + tl.arange(0, BLOCK_M)
     offs_d = tl.arange(0, BLOCK_D)
+    offs_m_i64 = offs_m.to(tl.int64)
+    offs_d_i64 = offs_d.to(tl.int64)
     mask_m = offs_m < N_q
     mask_d = offs_d < D
 
     q_ptrs = (
         Q_ptr
-        + b_idx * stride_qb
-        + h_q * stride_qh
-        + offs_m[:, None] * stride_qn
-        + offs_d[None, :] * stride_qd
+        + b_i64 * stride_qb
+        + hq_i64 * stride_qh
+        + offs_m_i64[:, None] * stride_qn
+        + offs_d_i64[None, :] * stride_qd
     )
     q_tile = tl.load(q_ptrs, mask=mask_m[:, None] & mask_d[None, :], other=0.0)
 
     n_valid = tl.load(
-        NValid_ptr + b_idx * stride_nb + h_kv * stride_nh + route_m * stride_nm
+        NValid_ptr + b_i64 * stride_nb + hkv_i64 * stride_nh + route_m_i64 * stride_nm
     )
-    idx_base = BlockIdx_ptr + b_idx * stride_ib + h_kv * stride_ih + route_m * stride_im
+    idx_base = BlockIdx_ptr + b_i64 * stride_ib + hkv_i64 * stride_ih + route_m_i64 * stride_im
 
-    k_base = K_ptr + b_idx * stride_kb + h_kv * stride_kh
-    v_base = V_ptr + b_idx * stride_vb + h_kv * stride_vh
+    k_base = K_ptr + b_i64 * stride_kb + hkv_i64 * stride_kh
+    v_base = V_ptr + b_i64 * stride_vb + hkv_i64 * stride_vh
 
     m_i = tl.full([BLOCK_M], float("-inf"), dtype=tl.float32)
     l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
     acc = tl.zeros([BLOCK_M, BLOCK_D], dtype=tl.float32)
 
+    offs_n_local = tl.arange(0, BLOCK_N)
     q_pos = q_offset + offs_m
 
     for step in range(0, n_valid):
-        blk_id = tl.load(idx_base + step * stride_ik)
-        offs_n = blk_id * BLOCK_N + tl.arange(0, BLOCK_N)
+        step_i64 = step.to(tl.int64)
+        blk_id = tl.load(idx_base + step_i64 * stride_ik)
+        offs_n = blk_id * BLOCK_N + offs_n_local
+        offs_n_i64 = offs_n.to(tl.int64)
         mask_kv = (offs_n[:, None] < N_kv) & mask_d[None, :]
 
         k_tile = tl.load(
-            k_base + offs_n[:, None] * stride_kn + offs_d[None, :] * stride_kd,
+            k_base + offs_n_i64[:, None] * stride_kn + offs_d_i64[None, :] * stride_kd,
             mask=mask_kv,
             other=0.0,
         )
         v_tile = tl.load(
-            v_base + offs_n[:, None] * stride_vn + offs_d[None, :] * stride_vd,
+            v_base + offs_n_i64[:, None] * stride_vn + offs_d_i64[None, :] * stride_vd,
             mask=mask_kv,
             other=0.0,
         )
@@ -177,10 +187,10 @@ def _ssa_prefill_fwd_kernel(
 
     o_ptrs = (
         O_ptr
-        + b_idx * stride_ob
-        + h_q * stride_oh
-        + offs_m[:, None] * stride_on
-        + offs_d[None, :] * stride_od
+        + b_i64 * stride_ob
+        + hq_i64 * stride_oh
+        + offs_m_i64[:, None] * stride_on
+        + offs_d_i64[None, :] * stride_od
     )
     tl.store(
         o_ptrs,
@@ -188,7 +198,7 @@ def _ssa_prefill_fwd_kernel(
         mask=mask_m[:, None] & mask_d[None, :],
     )
 
-    lse_ptrs = LSE_ptr + b_idx * stride_lb + h_q * stride_lh + offs_m * stride_ln
+    lse_ptrs = LSE_ptr + b_i64 * stride_lb + hq_i64 * stride_lh + offs_m_i64 * stride_ln
     tl.store(lse_ptrs, lse_tile, mask=mask_m)
 
 
@@ -243,40 +253,54 @@ def _ssa_decode_fwd_kernel(
     b_idx = pid_bh // H_kv
     h_kv = pid_bh % H_kv
 
+    split_i64 = split_id.to(tl.int64)
+    b_i64 = b_idx.to(tl.int64)
+    hkv_i64 = h_kv.to(tl.int64)
+
     offs_g = tl.arange(0, BLOCK_G)
     offs_d = tl.arange(0, BLOCK_D)
+    offs_d_i64 = offs_d.to(tl.int64)
     mask_g = offs_g < G
     mask_d = offs_d < D
 
     h_q_offs = h_kv * G + offs_g
-    q_ptrs = Q_ptr + b_idx * stride_qb + h_q_offs[:, None] * stride_qh + offs_d[None, :] * stride_qd
+    h_q_offs_i64 = h_q_offs.to(tl.int64)
+    q_ptrs = (
+        Q_ptr
+        + b_i64 * stride_qb
+        + h_q_offs_i64[:, None] * stride_qh
+        + offs_d_i64[None, :] * stride_qd
+    )
     q_tile = tl.load(q_ptrs, mask=mask_g[:, None] & mask_d[None, :], other=0.0)
 
-    n_valid = tl.load(NValid_ptr + b_idx * stride_nb + h_kv * stride_nh)
+    n_valid = tl.load(NValid_ptr + b_i64 * stride_nb + hkv_i64 * stride_nh)
     per_split = (n_valid + NUM_SPLITS - 1) // NUM_SPLITS
     step_start = split_id * per_split
     step_end = tl.minimum(n_valid, step_start + per_split)
 
-    idx_base = BlockIdx_ptr + b_idx * stride_ib + h_kv * stride_ih
-    k_base = K_ptr + b_idx * stride_kb + h_kv * stride_kh
-    v_base = V_ptr + b_idx * stride_vb + h_kv * stride_vh
+    idx_base = BlockIdx_ptr + b_i64 * stride_ib + hkv_i64 * stride_ih
+    k_base = K_ptr + b_i64 * stride_kb + hkv_i64 * stride_kh
+    v_base = V_ptr + b_i64 * stride_vb + hkv_i64 * stride_vh
 
     m_i = tl.full([BLOCK_G], float("-inf"), dtype=tl.float32)
     l_i = tl.zeros([BLOCK_G], dtype=tl.float32)
     acc = tl.zeros([BLOCK_G, BLOCK_D], dtype=tl.float32)
 
+    offs_n_local = tl.arange(0, BLOCK_N)
     for step in range(step_start, step_end):
-        blk_id = tl.load(idx_base + step * stride_ik)
-        offs_n = blk_id * BLOCK_N + tl.arange(0, BLOCK_N)
+        step_i64 = step.to(tl.int64)
+        blk_id = tl.load(idx_base + step_i64 * stride_ik)
+        offs_n = blk_id * BLOCK_N + offs_n_local
+        offs_n_i64 = offs_n.to(tl.int64)
         mask_kv = (offs_n[:, None] < N_kv) & mask_d[None, :]
 
         k_tile = tl.load(
-            k_base + offs_n[:, None] * stride_kn + offs_d[None, :] * stride_kd,
+            k_base + offs_n_i64[:, None] * stride_kn + offs_d_i64[None, :] * stride_kd,
             mask=mask_kv,
             other=0.0,
         )
         v_tile = tl.load(
-            v_base + offs_n[:, None] * stride_vn + offs_d[None, :] * stride_vd,
+            v_base + offs_n_i64[:, None] * stride_vn + offs_d_i64[None, :] * stride_vd,
             mask=mask_kv,
             other=0.0,
         )
@@ -308,14 +332,19 @@ def _ssa_decode_fwd_kernel(
 
     o_ptrs = (
         OPartial_ptr
-        + b_idx * stride_ob
-        + h_q_offs[:, None] * stride_oh
-        + split_id * stride_os
-        + offs_d[None, :] * stride_od
+        + b_i64 * stride_ob
+        + h_q_offs_i64[:, None] * stride_oh
+        + split_i64 * stride_os
+        + offs_d_i64[None, :] * stride_od
     )
     tl.store(o_ptrs, out_tile, mask=mask_g[:, None] & mask_d[None, :])
 
-    lse_ptrs = LSEPartial_ptr + b_idx * stride_lb + h_q_offs * stride_lh + split_id * stride_ls
+    lse_ptrs = (
+        LSEPartial_ptr
+        + b_i64 * stride_lb
+        + h_q_offs_i64 * stride_lh
+        + split_i64 * stride_ls
+    )
     tl.store(lse_ptrs, lse_tile, mask=mask_g)
 
 
