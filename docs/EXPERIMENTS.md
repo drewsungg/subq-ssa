@@ -10,8 +10,8 @@
 
 | Key Finding | Measured Result | Primary Source |
 | :--- | :--- | :--- |
-| **1M-Token Kernel Speedup** | **`51.72×`** faster than PyTorch SDPA (`2,393 ms` vs `123,791 ms`, `109.47×` FLOPs reduction, `166 MiB` VRAM) at `N = 1,048,576`, `k_max = 64` (`13.46×` E2E w/ routing) | [`bench_spark_1m.md`](results/bench_spark_1m.md) |
-| **Qwen4-35B-FP8 @ 128K (8-Needle)** | **`100.0%`** accuracy, **`2.84×` faster TTFT** (`80.74s` vs `229.00s`), **`5.09×` faster decode** (`74.99` vs `381.76 ms/tok`), **`2.39×` less delta VRAM** (`3.87` vs `9.24 GiB`) | [`ruler_qwen4_35b_fp8_ssa.json`](results/ruler_qwen4_35b_fp8_ssa.json) |
+| **1M-Token Kernel & E2E Speedup** | **`59.15×`** kernel / **`50.08×`** E2E (w/ routing!) faster than PyTorch SDPA (`2,110 ms` / `2,493 ms` vs `124,819 ms`, `109.47×` FLOPs reduction, `166 MiB` VRAM) at `N = 1,048,576`, `k_max = 64` | [`bench_spark_1m_v2.md`](results/bench_spark_1m_v2.md) |
+| **Qwen4-35B-FP8 @ 128K (8-Needle)** | **`100.0%`** accuracy, **`2.88×` faster TTFT** (`79.56s` vs `229.00s`), **`5.19×` faster decode** (`73.56` vs `381.76 ms/tok`), **`2.39×` less delta VRAM** (`3.87` vs `9.24 GiB`) | [`ruler_qwen4_35b_fp8_ssa_v2.json`](results/ruler_qwen4_35b_fp8_ssa_v2.json) |
 | **Qwen4-35B-FP8 Live @ 512K** | **`100.0%`** passkey accuracy in **`5.18 GiB`** lossless FP8 KV pool; exact **$O(N)$ linear prefill** (`318.72s` = `3.95×` of 128K), `84.82 ms/tok` (`11.8 tok/s`) | [`ruler_qwen4_35b_fp8_ssa.json`](results/ruler_qwen4_35b_fp8_ssa.json) |
 | **Hard 128K 4-Hop Reasoning** | **`100.0%` vs `0.0%`** native Qwen4 on 4-hop Variable Tracking (`2.48×` TTFT, `2.77×` decode) | [`qwen4_hard_eval.json`](results/qwen4_hard_eval.json) |
 | **Zero Short-Context Regression** | **100% ARC-Easy**, **90% GSM8K** (exact tie w/ native via Hybrid BF16 recent window), **1.0183× 16K Code PPL** | [`qwen4_hard_eval_v2.json`](results/qwen4_hard_eval_v2.json) |
@@ -143,10 +143,26 @@ Sources: [`qwen4_hard_eval.json`](results/qwen4_hard_eval.json) (`v1`, pure FP8)
 
 ---
 
-## 9. Upcoming Experiments (Phase 2 Tracker)
+## 9. Experiment 5 — Phase 2 Speed Blitz (Fused 2-Level Triton Routing + `fla` DeltaNet)
+
+After profiling `v1` at `1M` tokens (`51.72×` kernel vs `13.46×` E2E), we replaced PyTorch envelope routing with two fused 64-bit GQA Triton kernels (`box_envelope_block_scores_gqa_triton` + `box_envelope_superblock_fine_gqa_triton`, commit `96b0b7c`) and a zero-$O(M_{\text{kv}})$ fast inference path, and installed `flash-linear-attention==0.6.1` (`fla`) on Spark for Qwen4's 30 DeltaNet layers.
+
+1. **Pure Attention `2K → 1,048,576` E2E Jump ([`bench_spark_1m_v2.md`](results/bench_spark_1m_v2.md)):**
+   - **`1M` (`k_max=64`) E2E routing+attention** jumped from `13.46×` (`9,194.5 ms`) → **`50.08×` (`2,492.6 ms` vs `124,818.6 ms` SDPA)**, with routing overhead dropping **`17.8×`** (`6,801 ms → 382 ms`) and pure kernel hitting **`59.15×` (`2,110.2 ms`)**.
+   - **`512K` (`k_max=64`) E2E** jumped from `9.15×` → **`24.75×`** (`36.88×` kernel).
+   - **`128K` (`k_max=64`) E2E** jumped from `5.91×` → **`9.53×`** (`10.36×` kernel).
+2. **`fla` DeltaNet on `sm_121` ([`fla_deltanet_bench.json`](results/fla_deltanet_bench.json)):**
+   - `transformers` dispatched cleanly to `fla` (`hf_cos = 1.0`): **`2.84 ms`** per 4K chunk and **`0.045 ms`** per decode step.
+3. **Full-Model `Qwen4-35B-A3B-FP8` @ 128K (`v2`, [`ruler_qwen4_35b_fp8_ssa_v2.json`](results/ruler_qwen4_35b_fp8_ssa_v2.json)):**
+   - **`100.0%`**, **`79.56s` TTFT (`2.88×` vs native)**, **`73.56 ms/tok` (`5.19×` vs native)**, `3.87 GiB` delta VRAM (w/ `bf16_recent_blocks=32`).
+   - *Architectural bottleneck identified:* Once attention & DeltaNet are accelerated, full-model prefill on Spark's `273 GB/s` LPDDR5X is **MoE weight-bandwidth bound** (`55.18 GiB` streamed across 32 4K chunks).
+
+---
+
+## 10. Upcoming Experiments (Phase 2 Tracker)
 
 | Run | Goal | Status |
 | :--- | :--- | :---: |
-| **Speed Blitz** | True 2-level sparse gathering + fused Triton box-envelope routing (`13.5× → ~40×` E2E @ 1M) + `flash-linear-attention` (`fla`) for Qwen4's 30 DeltaNet layers | Queued |
+| **Speed Blitz** | True 2-level sparse gathering + fused Triton box-envelope routing (`13.5× → 50.08×` E2E @ 1M, `59.15×` kernel) + `fla` DeltaNet (`2.84 ms/4K`) | **Done** |
 | **Live `1M → 2M → 4M` Qwen4** | Real `Qwen4-35B-A3B-FP8 + Open-SSA` at `1,048,576` lossless (`~10.4 GiB` KV) & `2M–4M` w/ YaRN + `evict_sublinear` | Queued |
 | **`gated_tripath` + Atlantic-CC** | Stream `commoncrawl/atlantic-cc-v1.0` + synthetic aggregation to distill Qwen4's 10 attention routers & landmarks (`128K+` CWE recovery) | Queued |

@@ -1,0 +1,24 @@
+{
+  "warmup_4k": {
+    "context_length": 4096,
+    "num_needles": 1,
+    "accuracy": 1.0,
+    "prefill_s": 7.5195659219753,
+    "decode_ms_per_tok": 278.6526818682129,
+    "peak_vram_mib": 2295.16845703125,
+    "ssa_kv_mib": 84.60716247558594,
+    "target": "329868",
+    "decoded": " 329868. sky is blue. The sun is yellow"
+  },
+  "probe_128k_8needle": {
+    "context_length": 131072,
+    "num_needles": 8,
+    "accuracy": 1.0,
+    "prefill_s": 79.56461958301952,
+    "decode_ms_per_tok": 73.56438246788457,
+    "peak_vram_mib": 3964.0283203125,
+    "ssa_kv_mib": 1369.260482788086,
+    "target": "354772",
+    "decoded": " 354772.\nWhat is the passkey for key"
+  }
+}
