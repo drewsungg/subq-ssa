@@ -85,7 +85,9 @@ def patch_hf_model_with_ssa(
     if layer_indices is not None:
         target_set = set(layer_indices)
     elif layer_types is not None:
-        target_set = {i for i, lt in enumerate(layer_types) if lt == "full_attention"}
+        target_set = {
+            i for i, lt in enumerate(layer_types) if lt in ("full_attention", "indexed_attention")
+        }
     else:
         target_set = set(range(len(layers)))
 
