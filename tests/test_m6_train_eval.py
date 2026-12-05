@@ -364,3 +364,36 @@ def test_bench_kernels_csv_and_markdown_output(
     assert len(parsed) == 3
     assert rows[0]["flops_reduction"] < rows[1]["flops_reduction"] < rows[2]["flops_reduction"]
     assert rows[2]["speedup_kernel"] is not None and rows[2]["speedup_kernel"] > 1.5
+
+
+def test_hard_benchmark_prompts_and_scorers() -> None:
+    """Verify VT, Common Words, and Codebase QA prompt builders & scorers."""
+    from evals.hard_benchmarks import (
+        build_codebase_qa_prompt,
+        build_common_words_prompt,
+        build_variable_tracking_prompt,
+        score_codebase_qa,
+        score_common_words,
+        score_numeric_answer,
+    )
+
+    class _MockTok:
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            return [abs(hash(w)) % 1000 + 1 for w in text.split()]
+
+    tok = _MockTok()
+    vt_ids, vt_tgt = build_variable_tracking_prompt(tok, target_len=512, num_hops=4, seed=1)
+    assert vt_ids.ndim == 2 and vt_ids.shape[1] >= 400
+    assert score_numeric_answer(f"The answer is {vt_tgt}.", vt_tgt) == 1.0
+    assert score_numeric_answer("The answer is 00000.", vt_tgt) == 0.0
+
+    cwe_ids, cwe_tgts = build_common_words_prompt(tok, target_len=512, num_common=3, common_freq=6, seed=2)
+    assert cwe_ids.ndim == 2 and len(cwe_tgts) == 3
+    assert score_common_words(", ".join(cwe_tgts), cwe_tgts) == 1.0
+    assert score_common_words(cwe_tgts[0], cwe_tgts) == pytest.approx(1.0 / 3.0)
+
+    repo_root = Path(__file__).resolve().parents[1]
+    cqa_ids, cqa_tgts = build_codebase_qa_prompt(tok, repo_root, target_len=1024, seed=3)
+    assert cqa_ids.ndim == 2 and len(cqa_tgts) == 4
+    assert score_codebase_qa("1. 448\n2. 4096\n3. 3\n4. 0.95", cqa_tgts) == 1.0
+    assert score_codebase_qa("1. 448\n2. 9999\n3. 3\n4. 0.0", cqa_tgts) == 0.5
