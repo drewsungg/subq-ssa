@@ -11,8 +11,8 @@
 | Key Finding | Measured Result | Primary Source |
 | :--- | :--- | :--- |
 | **1M-Token Kernel & E2E Speedup** | **`59.15×`** kernel / **`50.08×`** E2E (w/ routing!) faster than PyTorch SDPA (`2,110 ms` / `2,493 ms` vs `124,819 ms`, `109.47×` FLOPs reduction, `166 MiB` VRAM) at `N = 1,048,576`, `k_max = 64` | [`bench_spark_1m_v2.md`](results/bench_spark_1m_v2.md) |
-| **Qwen4-35B-FP8 @ 128K (8-Needle)** | **`100.0%`** accuracy, **`2.88×` faster TTFT** (`79.56s` vs `229.00s`), **`5.19×` faster decode** (`73.56` vs `381.76 ms/tok`), **`2.39×` less delta VRAM** (`3.87` vs `9.24 GiB`) | [`ruler_qwen4_35b_fp8_ssa_v2.json`](results/ruler_qwen4_35b_fp8_ssa_v2.json) |
-| **Qwen4-35B-FP8 Live @ 512K** | **`100.0%`** passkey accuracy in **`5.18 GiB`** lossless FP8 KV pool; exact **$O(N)$ linear prefill** (`318.72s` = `3.95×` of 128K), `84.82 ms/tok` (`11.8 tok/s`) | [`ruler_qwen4_35b_fp8_ssa.json`](results/ruler_qwen4_35b_fp8_ssa.json) |
+| **Qwen4-35B-FP8 Live @ 1,048,576 (1M)** | **`100.0%`** lossless passkey recall in **`10.40 GiB`** FP8 KV (`67.20 GiB` peak total); flat **$O(N)$ `1,650.5 tok/s`** prefill (`635.3s`), **`7.28 tok/s`** decode (**`2.78×` faster than native Qwen4 at 128K!**) | [`ruler_qwen4_35b_fp8_1m_ssa.json`](results/ruler_qwen4_35b_fp8_1m_ssa.json) |
+| **Qwen4-35B-FP8 @ 128K** | **`100.0%`** accuracy, **`3.01×` faster TTFT** (`76.11s` vs `229.00s`), **`6.58×` faster decode** (`58.02` vs `381.76 ms/tok` = `17.23 tok/s`), **`~3.2×` less delta VRAM** (`2.88` vs `9.24 GiB` w/ `logits_to_keep=1`) | [`ruler_qwen4_35b_fp8_1m_ssa.json`](results/ruler_qwen4_35b_fp8_1m_ssa.json) |
 | **Hard 128K 4-Hop Reasoning** | **`100.0%` vs `0.0%`** native Qwen4 on 4-hop Variable Tracking (`2.48×` TTFT, `2.77×` decode) | [`qwen4_hard_eval.json`](results/qwen4_hard_eval.json) |
 | **Zero Short-Context Regression** | **100% ARC-Easy**, **90% GSM8K** (exact tie w/ native via Hybrid BF16 recent window), **1.0183× 16K Code PPL** | [`qwen4_hard_eval_v2.json`](results/qwen4_hard_eval_v2.json) |
 
@@ -99,6 +99,7 @@ Because only 10 layers use attention with `H_kv=2`, **Open-SSA FP8 KV storage co
 | `131,072` | Native Qwen4 | 8 | `100.0%` | `229.00s` | `381.76` | `9.24 GiB` | — | [`128k_native.json`](results/ruler_qwen4_35b_fp8_128k_native.json) |
 | **`131,072`** | **+ Open-SSA** | **8** | **`100.0%`** | **`80.74s` (`2.84×`)** | **`74.99` (`5.09×`)** | **`3.87 GiB` (`2.39×`)** | `1.30 GiB` | [`ssa.json`](results/ruler_qwen4_35b_fp8_ssa.json) |
 | **`524,288`** | **+ Open-SSA** | **1** | **`100.0%`** | **`318.72s`** *(3.95× of 128K)* | **`84.82`** | **`7.68 GiB`** | `5.18 GiB` | [`ssa.json`](results/ruler_qwen4_35b_fp8_ssa.json) |
+| **`1,048,576`** | **+ Open-SSA (Speed Blitz)** | **1** | **`100.0%`** | **`635.31s`** *(1,650.5 tok/s)* | **`137.42`** *(7.28 tok/s)* | **`11.94 GiB`** *(10.40 KV + 1.54 act)* | `10.40 GiB` | [`1m_ssa.json`](results/ruler_qwen4_35b_fp8_1m_ssa.json) |
 
 ---
 
@@ -159,10 +160,35 @@ After profiling `v1` at `1M` tokens (`51.72×` kernel vs `13.46×` E2E), we repl
 
 ---
 
-## 10. Upcoming Experiments (Phase 2 Tracker)
+## 10. Experiment 6 — Live `1,048,576` (1M) Lossless `Qwen4-35B-A3B-FP8`
+
+Using [`evals/bench_ultra_long.py`](../evals/bench_ultra_long.py) (`chunk_size=8192`, `logits_to_keep=1`, `k_max=64`, `bf16_recent_blocks=32`, `unified_zero_copy`, native Qwen4 RoPE, commit `7725ba2`), we ran live end-to-end **1,048,576-token** lossless inference on a single DGX Spark while `UI-TARS-1.5-7B` remained live in the background ([`ruler_qwen4_35b_fp8_1m_ssa.json`](results/ruler_qwen4_35b_fp8_1m_ssa.json)).
+
+1. **`128K` w/ `chunk_size=8192` + `logits_to_keep=1`:** **`100.0%`** (`329868`), **`76.11s` TTFT (`3.01×` vs native `229.00s`)**, **`58.02 ms/tok` (`17.23 tok/s`, `6.58×` vs native `2.6 tok/s`)**, `1.34 GiB` KV + `1.54 GiB` peak activation scratch.
+2. **Live `1,048,576` (1M) Lossless Passkey (`depth=0.50`):**
+   - **Accuracy:** **`100.0%`** (`target=329868`, `decoded=' 329868.\nWhat is the passkey for key'`)
+   - **Decode @ 1M:** **`137.42 ms/tok` (`7.28 tok/s`)** — **`2.78×` faster at 1M tokens than native Qwen4 is at 128K (`381.76 ms/tok`)!**
+   - **Memory @ 1M:** `55.18 GiB` weights + **`10.40 GiB`** lossless FP8 KV/index/BF16-recent pool + `1.54 GiB` activation scratch = **`67.20 GiB` peak** (`65.66 GiB` steady).
+   - **Exact Flat-Line $O(N)$ Prefill Throughput Across All 8 Checkpoints (`0.5%` variance across 8× context):**
+
+| Tokens Prefilled | Cumulative Time (s) | Throughput (`tok/s`) | Steady GPU Alloc (GiB) |
+| ---: | ---: | ---: | ---: |
+| `131,072` (`128K`) | `79.01` | `1,659.0` | `65.66` |
+| `262,144` (`256K`) | `159.29` | `1,645.7` | `65.66` |
+| `393,216` (`384K`) | `239.43` | `1,642.3` | `65.66` |
+| `524,288` (`512K`) | `318.64` | `1,645.4` | `65.66` |
+| `655,360` (`640K`) | `398.20` | `1,645.8` | `65.66` |
+| `786,432` (`768K`) | `477.52` | `1,646.9` | `65.66` |
+| `917,504` (`896K`) | `556.63` | `1,648.3` | `65.66` |
+| **`1,048,576` (`1M`)** | **`635.31`** | **`1,650.5`** | **`65.66`** |
+
+---
+
+## 11. Upcoming Experiments (Phase 2 Tracker)
 
 | Run | Goal | Status |
 | :--- | :--- | :---: |
 | **Speed Blitz** | True 2-level sparse gathering + fused Triton box-envelope routing (`13.5× → 50.08×` E2E @ 1M, `59.15×` kernel) + `fla` DeltaNet (`2.84 ms/4K`) | **Done** |
-| **Live `1M → 2M → 4M` Qwen4** | Real `Qwen4-35B-A3B-FP8 + Open-SSA` at `1,048,576` lossless (`~10.4 GiB` KV) & `2M–4M` w/ YaRN + `evict_sublinear` | Queued |
+| **Live `1M` Lossless Qwen4** | Real `Qwen4-35B-A3B-FP8 + Open-SSA` at `1,048,576` lossless (`100%`, `1,650.5 tok/s` flat $O(N)$, `7.28 tok/s` dec, `10.40 GiB` KV) | **Done** |
+| **Live `2M → 4M` YaRN Push** | Extrapolate `Qwen4-35B-A3B-FP8` past native 1M via M-RoPE in-place YaRN (`2M` lossless / `4M` w/ `evict_sublinear`) | Queued |
 | **`gated_tripath` + Atlantic-CC** | Stream `commoncrawl/atlantic-cc-v1.0` + synthetic aggregation to distill Qwen4's 10 attention routers & landmarks (`128K+` CWE recovery) | Queued |
