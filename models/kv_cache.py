@@ -8,6 +8,7 @@ from typing import Literal
 import torch
 
 from kernels.fp8_quant import (
+    dequantize_k_block_ref,
     dequantize_tensor_per_block_fp8,
     quantize_k_block_ref,
     quantize_kv_blocks_triton,
@@ -219,7 +220,11 @@ class SSAKVCache:
 
         # Tier 2: Always-GPU-resident 2-level routing index (Retrieval Heads only)
         self.allocate_landmarks = (
-            (config.fusion_mode == "gated_tripath" or self.backend == "evict_sublinear")
+            (
+                config.fusion_mode == "gated_tripath"
+                or config.router_type == "hybrid_cmp"
+                or self.backend == "evict_sublinear"
+            )
             if allocate_landmarks is None
             else allocate_landmarks
         )
@@ -403,8 +408,8 @@ class SSAKVCache:
             cpu_slot = int(self.cpu_block_table[ret_id, b_idx, ev_blk].item())
             if cpu_slot < 0:
                 cpu_slot = self._cpu_used
-                self._cpu_used += 1
-                self._ensure_cpu_capacity(self._cpu_used)
+                self._ensure_cpu_capacity(cpu_slot + 1)
+                self._cpu_used = cpu_slot + 1
                 assert self.cpu_k_pool is not None and self.cpu_v_pool is not None
                 if self.copy_stream is not None:
                     self.copy_stream.wait_stream(torch.cuda.current_stream(self.device))
@@ -909,6 +914,144 @@ class SSAKVCache:
             self.k_min_0[r0:r1, :, :m_0].permute(1, 2, 0, 3),
             self.k_max_0[r0:r1, :, :m_0].permute(1, 2, 0, 3),
         )
+
+    def get_k_landmarks(self, layer_idx: int) -> torch.Tensor | None:
+        """Return dequantized [B, M_cur, H_kv, D] block key landmarks (for hybrid_cmp), or None."""
+        m_cur = self.num_blocks(layer_idx)
+        if self.k_cmp is None or m_cur == 0:
+            return None
+        ret_range = self._layer_ret_range[layer_idx]
+        if ret_range is not None:
+            r0, r1 = ret_range
+            if self.is_fp8:
+                assert self.k_cmp_scale is not None
+                kc = dequantize_tensor_per_block_fp8(
+                    self.k_cmp[r0:r1, :, :m_cur], self.k_cmp_scale[r0:r1, :, :m_cur]
+                )
+            else:
+                kc = self.k_cmp[r0:r1, :, :m_cur]
+            return kc.permute(1, 2, 0, 3)
+
+        k_cmp_out = torch.zeros(
+            (self.batch_size, m_cur, self.h_kv, self.head_dim),
+            device=self.device,
+            dtype=torch.bfloat16,
+        )
+        for h_idx in range(self.h_kv):
+            ret_id = self._ret_head_map_list[layer_idx][h_idx]
+            if ret_id < 0:
+                continue
+            if self.is_fp8:
+                assert self.k_cmp_scale is not None
+                k_cmp_out[:, :, h_idx] = dequantize_tensor_per_block_fp8(
+                    self.k_cmp[ret_id, :, :m_cur], self.k_cmp_scale[ret_id, :, :m_cur]
+                )
+            else:
+                k_cmp_out[:, :, h_idx] = self.k_cmp[ret_id, :, :m_cur]
+        return k_cmp_out
+
+    def iter_dequantized_k_blocks(
+        self,
+        layer_idx: int,
+        batch_idx: int = 0,
+        chunk_blocks: int = 2048,
+    ):
+        """Yield `(blk_start, k_chunk [N_blk, H_kv, B, D] bf16, valid_tokens)` in $O(chunk)$ VRAM."""
+        m_cur = self.num_blocks(layer_idx)
+        cur_seq_len = self._seq_lens[layer_idx]
+        if m_cur == 0 or cur_seq_len == 0:
+            return
+
+        s_cnt = self.bf16_sink_blocks
+        r_cnt = self.bf16_recent_blocks
+        recent_start = max(s_cnt, m_cur - r_cnt)
+
+        for blk_start in range(0, m_cur, chunk_blocks):
+            blk_end = min(m_cur, blk_start + chunk_blocks)
+            n_blks = blk_end - blk_start
+            valid_tokens = min(n_blks * self.block_size, cur_seq_len - blk_start * self.block_size)
+            k_chunk = torch.zeros(
+                (n_blks, self.h_kv, self.block_size, self.head_dim),
+                device=self.device,
+                dtype=torch.bfloat16,
+            )
+
+            for h_idx in range(self.h_kv):
+                ret_id = self._ret_head_map_list[layer_idx][h_idx]
+                if self._is_direct_ret_map and ret_id >= 0:
+                    base = self._slot_base_list[layer_idx][batch_idx][h_idx]
+                    slots = torch.arange(
+                        base + blk_start, base + blk_end, device=self.device, dtype=torch.long
+                    )
+                    if self.is_fp8:
+                        assert self.k_scales is not None
+                        k_chunk[:, h_idx] = dequantize_k_block_ref(
+                            self.k_pool[slots], self.k_scales[slots], out_dtype=torch.bfloat16
+                        )
+                    else:
+                        k_chunk[:, h_idx] = self.k_pool[slots]
+                elif ret_id < 0:
+                    base = self._slot_base_list[layer_idx][batch_idx][h_idx]
+                    min_stream = max(0, m_cur - self.c_stream)
+                    b_ids = torch.arange(blk_start, blk_end, device=self.device)
+                    in_ring = (b_ids < self.config.n_sink_blocks) | (b_ids >= min_stream)
+                    if in_ring.any():
+                        slots = (base + (b_ids[in_ring] % self.c_stream)).long()
+                        if self.is_fp8:
+                            assert self.k_scales is not None
+                            k_chunk[in_ring, h_idx] = dequantize_k_block_ref(
+                                self.k_pool[slots], self.k_scales[slots], out_dtype=torch.bfloat16
+                            )
+                        else:
+                            k_chunk[in_ring, h_idx] = self.k_pool[slots]
+                else:
+                    gpu_slots = self.gpu_block_table[ret_id, batch_idx, blk_start:blk_end]
+                    on_gpu = gpu_slots >= 0
+                    if on_gpu.any():
+                        g_s = gpu_slots[on_gpu].long()
+                        if self.is_fp8:
+                            assert self.k_scales is not None
+                            k_chunk[on_gpu, h_idx] = dequantize_k_block_ref(
+                                self.k_pool[g_s], self.k_scales[g_s], out_dtype=torch.bfloat16
+                            )
+                        else:
+                            k_chunk[on_gpu, h_idx] = self.k_pool[g_s]
+
+                    miss = ~on_gpu
+                    if (
+                        miss.any()
+                        and self.backend == "offload_lossless"
+                        and self.cpu_block_table is not None
+                        and self.cpu_k_pool is not None
+                    ):
+                        cpu_slots = self.cpu_block_table[ret_id, batch_idx, blk_start:blk_end].to(
+                            self.device
+                        )
+                        on_cpu = miss & (cpu_slots >= 0)
+                        if on_cpu.any():
+                            c_s = cpu_slots[on_cpu].cpu().long()
+                            c_k = self.cpu_k_pool[c_s].to(self.device)
+                            if self.is_fp8:
+                                assert self.cpu_k_scales is not None
+                                c_sc = self.cpu_k_scales[c_s].to(self.device)
+                                k_chunk[on_cpu, h_idx] = dequantize_k_block_ref(
+                                    c_k, c_sc, out_dtype=torch.bfloat16
+                                )
+                            else:
+                                k_chunk[on_cpu, h_idx] = c_k
+
+                if self.bf16_k_pool is not None and self._bf16_base_gpu is not None:
+                    b_ids = torch.arange(blk_start, blk_end, device=self.device)
+                    is_bf16 = (b_ids < s_cnt) | (b_ids >= recent_start)
+                    if is_bf16.any():
+                        bf_base = int(self._bf16_base_gpu[layer_idx, batch_idx, h_idx].item())
+                        loc_b = b_ids[is_bf16]
+                        bf_slots = torch.where(
+                            loc_b < s_cnt, bf_base + loc_b, bf_base + s_cnt + (loc_b % r_cnt)
+                        ).long()
+                        k_chunk[is_bf16, h_idx] = self.bf16_k_pool[bf_slots]
+
+            yield blk_start, k_chunk, valid_tokens
 
     def resolve_slots(
         self,

@@ -56,7 +56,7 @@ class SSAAttention(nn.Module):
         o_proj: nn.Module,
         q_norm: nn.Module | None = None,
         k_norm: nn.Module | None = None,
-        superblock_threshold: int = 4096,
+        superblock_threshold: int | None = None,
         has_q_gate: bool = False,
         ssa_layer_idx: int | None = None,
     ) -> None:
@@ -90,7 +90,9 @@ class SSAAttention(nn.Module):
         )
 
         self.router = HierarchicalBlockRouter(
-            ssa_config, superblock_threshold=superblock_threshold
+            ssa_config,
+            superblock_threshold=superblock_threshold,
+            top_k_superblocks=ssa_config.top_k_superblocks,
         ).to(device=dev, dtype=dt)
 
         if ssa_config.fusion_mode == "gated_tripath":
@@ -109,11 +111,14 @@ class SSAAttention(nn.Module):
         self.last_router_output: RouterOutput | None = None
         self.store_teacher_qk = False
         self.last_teacher_qk: tuple[torch.Tensor, torch.Tensor] | None = None
+        self.capture_last_q = False
+        self.last_q: torch.Tensor | None = None
 
     def clear_cached_diagnostics(self) -> None:
         """Release cached router outputs and teacher Q/K tensors to avoid graph retention."""
         self.last_router_output = None
         self.last_teacher_qk = None
+        self.last_q = None
 
     def _run_sparse(
         self,
@@ -192,6 +197,8 @@ class SSAAttention(nn.Module):
         v = v.contiguous()
         if self.store_teacher_qk:
             self.last_teacher_qk = (q.detach(), k.detach())
+        if self.capture_last_q:
+            self.last_q = q[:, -1:, :, :].detach()
 
         active_cache = cache if cache is not None else past_key_values
         blk_sz = self.ssa_config.block_size
@@ -215,6 +222,11 @@ class SSAAttention(nn.Module):
             cur_len = ssa_cache.seq_len(cache_l_idx)
             k_min, k_max = ssa_cache.get_envelopes(cache_l_idx)
             k_min_0, k_max_0 = ssa_cache.get_superblock_envelopes(cache_l_idx)
+            k_cmp = (
+                ssa_cache.get_k_landmarks(cache_l_idx)
+                if self.ssa_config.router_type == "hybrid_cmp"
+                else None
+            )
             need_scores = self.store_router_output or (not ssa_cache._is_direct_ret_map)
 
             rout = self.router.route_from_envelopes(
@@ -225,6 +237,7 @@ class SSAAttention(nn.Module):
                 q_offset=q_offset,
                 q_block_size=qb,
                 duo_head_mask=self.duo_head_mask,
+                k_cmp=k_cmp,
                 k_min_0=k_min_0,
                 k_max_0=k_max_0,
                 return_scores=need_scores,

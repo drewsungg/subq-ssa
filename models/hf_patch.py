@@ -148,7 +148,7 @@ def patch_hf_model_with_ssa(
     orig_max_position_embeddings: int | None = None,
     ssa_active_tokens: int | None = None,
     layer_indices: Sequence[int] | None = None,
-    superblock_threshold: int = 4096,
+    superblock_threshold: int | None = None,
 ) -> nn.Module:
     """Replace attention layers (and optionally RoPE) on a HF CausalLM/VLM with Open-SSA."""
     backbone, text_cfg = _resolve_text_backbone_and_config(model)
@@ -202,6 +202,12 @@ def patch_hf_model_with_ssa(
             orig_max_position_embeddings=orig_max_position_embeddings,
             ssa_active_tokens=ssa_active_tokens,
         )
+
+    inv_freq = getattr(getattr(backbone, "rotary_emb", None), "inv_freq", None)
+    if isinstance(inv_freq, torch.Tensor):
+        for idx, layer in enumerate(layers):
+            if idx in target_set and isinstance(layer.self_attn, SSAAttention):
+                layer.self_attn.router.set_rope_inv_freq(inv_freq)
 
     model._ssa_config = ssa_config  # type: ignore[attr-defined]
     model._ssa_num_layers = ssa_idx  # type: ignore[attr-defined]

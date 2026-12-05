@@ -1,6 +1,7 @@
 """Configuration dataclass and YAML loader for Open-SSA."""
 
 from dataclasses import dataclass
+import math
 from pathlib import Path
 from typing import Literal
 
@@ -40,6 +41,14 @@ class SSAConfig:
     bf16_recent_blocks: int = 0
     max_context_length: int = 4_194_304
 
+    # 2-level superblock & RoPE bounding-box mitigations (Phase 3)
+    superblock_threshold: int = 4096
+    top_k_superblocks: int = 16
+    rope_mitigation: Literal["none", "freq_mask", "pair_norm", "hybrid_center"] = "none"
+    rope_theta: float = 10_000_000.0
+    rope_partial_factor: float = 1.0
+    rope_wrap_rad: float = math.pi
+
     def __post_init__(self) -> None:
         if self.num_key_value_heads <= 0 or self.num_attention_heads <= 0:
             raise ValueError("num_attention_heads and num_key_value_heads must be positive.")
@@ -63,6 +72,16 @@ class SSAConfig:
             raise ValueError(f"nucleus_tau ({self.nucleus_tau}) must be in (0.0, 1.0].")
         if self.bf16_recent_blocks < 0:
             raise ValueError(f"bf16_recent_blocks ({self.bf16_recent_blocks}) must be >= 0.")
+        if self.superblock_threshold < 1:
+            raise ValueError(f"superblock_threshold ({self.superblock_threshold}) must be >= 1.")
+        if self.top_k_superblocks < 1:
+            raise ValueError(f"top_k_superblocks ({self.top_k_superblocks}) must be >= 1.")
+        if self.rope_theta <= 0.0:
+            raise ValueError(f"rope_theta ({self.rope_theta}) must be positive.")
+        if not (0.0 < self.rope_partial_factor <= 1.0):
+            raise ValueError(f"rope_partial_factor ({self.rope_partial_factor}) must be in (0.0, 1.0].")
+        if self.rope_wrap_rad <= 0.0:
+            raise ValueError(f"rope_wrap_rad ({self.rope_wrap_rad}) must be positive.")
 
     @property
     def gqa_group_size(self) -> int:
