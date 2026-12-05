@@ -1,0 +1,55 @@
+{
+  "overall_accuracy": 1.0,
+  "num_samples": 6,
+  "cells": [
+    {
+      "context_length": 4096,
+      "depth": 0.1,
+      "accuracy": 1.0,
+      "prefill_s": 6.118291577033233,
+      "decode_ms_per_tok": 225.10448146689063,
+      "peak_vram_mib": 1252.03125
+    },
+    {
+      "context_length": 4096,
+      "depth": 0.5,
+      "accuracy": 1.0,
+      "prefill_s": 4.105339290981647,
+      "decode_ms_per_tok": 321.2328812029834,
+      "peak_vram_mib": 1220.03125
+    },
+    {
+      "context_length": 4096,
+      "depth": 0.9,
+      "accuracy": 1.0,
+      "prefill_s": 3.4245979669503868,
+      "decode_ms_per_tok": 215.03438226645812,
+      "peak_vram_mib": 1220.03125
+    },
+    {
+      "context_length": 32768,
+      "depth": 0.1,
+      "accuracy": 1.0,
+      "prefill_s": 31.7857978210086,
+      "decode_ms_per_tok": 360.5361455973858,
+      "peak_vram_mib": 2408.25
+    },
+    {
+      "context_length": 32768,
+      "depth": 0.5,
+      "accuracy": 1.0,
+      "prefill_s": 31.18472828803351,
+      "decode_ms_per_tok": 244.87269346912703,
+      "peak_vram_mib": 2408.25
+    },
+    {
+      "context_length": 32768,
+      "depth": 0.9,
+      "accuracy": 1.0,
+      "prefill_s": 31.503357299021445,
+      "decode_ms_per_tok": 279.45758020117256,
+      "peak_vram_mib": 2408.25
+    }
+  ],
+  "summary_markdown": "| Context Length | Depth | Accuracy | Prefill TTFT (s) | Decode (ms/tok) | Peak VRAM (MiB) |\n| ---: | ---: | ---: | ---: | ---: | ---: |\n| 4096 | 0.10 | 100.0% | 6.118 | 225.10 | 1252.0 |\n| 4096 | 0.50 | 100.0% | 4.105 | 321.23 | 1220.0 |\n| 4096 | 0.90 | 100.0% | 3.425 | 215.03 | 1220.0 |\n| 32768 | 0.10 | 100.0% | 31.786 | 360.54 | 2408.2 |\n| 32768 | 0.50 | 100.0% | 31.185 | 244.87 | 2408.2 |\n| 32768 | 0.90 | 100.0% | 31.503 | 279.46 | 2408.2 |"
+}

@@ -1,0 +1,15 @@
+{
+  "overall_accuracy": 1.0,
+  "num_samples": 1,
+  "cells": [
+    {
+      "context_length": 262144,
+      "depth": 0.5,
+      "accuracy": 1.0,
+      "prefill_s": 249.81663479399867,
+      "decode_ms_per_tok": 369.38212799917284,
+      "peak_vram_mib": 5292.0625
+    }
+  ],
+  "summary_markdown": "| Context Length | Depth | Accuracy | Prefill TTFT (s) | Decode (ms/tok) | Peak VRAM (MiB) |\n| ---: | ---: | ---: | ---: | ---: | ---: |\n| 262144 | 0.50 | 100.0% | 249.817 | 369.38 | 5292.1 |"
+}

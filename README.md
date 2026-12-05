@@ -6,7 +6,9 @@ An open-source, reproducible ultra-long-context language model architecture insp
 
 - **Subquadratic Sparse Attention (SSA):** GQA-aligned 2-level hierarchical block-sparse attention (`block_size=64`, `superblock_size=4096`) with bound-preserving `min/max` envelopes, learned compressed landmarks, and sink + sliding-window anchors.
 - **Sublinear 3-Tier Paged KV Cache:** FP8 (per-channel K / per-token V) hot pool + compressed routing index + `unified_zero_copy` (DGX Spark), `offload_lossless` (discrete GPU + pinned host RAM), or `evict_sublinear` policies.
-- **Qwen Donor Surgery:** Non-invasive Hugging Face attention patching (`Qwen/Qwen3-8B` baseline) with YaRN RoPE scaling for 1M–4M token contexts.
+- **Qwen Donor Surgery:** Non-invasive Hugging Face attention patching (`Qwen/Qwen3-8B` baseline & `Qwen/Qwen4-35B-A3B-FP8` hybrid DeltaNet+QSA) with YaRN RoPE scaling for 1M–4M token contexts.
+
+> **Latest Benchmarks & Technical Report:** See [**`docs/EXPERIMENTS.md`**](docs/EXPERIMENTS.md) (backed by raw outputs in [`docs/results/`](docs/results/)) — **`51.72×`** kernel speedup over PyTorch SDPA at **1,048,576 tokens**, **`2.84×` TTFT / `5.09×` decode / `2.39×` VRAM** on `Qwen4-35B-A3B-FP8` at 128K (`100%` on 4-hop VT vs. `0%` native), and live **`512K`** inference in `5.18 GiB` FP8 KV.
 
 ## Quickstart
 

@@ -1,0 +1,134 @@
+{
+  "native": {
+    "mode": "native",
+    "code_ppl": {
+      "nll": 0.3696553578632681,
+      "ppl": 1.4472357502820872,
+      "num_tokens": 16383.0
+    },
+    "arc_easy_25": {
+      "accuracy": 1.0,
+      "correct": 25,
+      "total": 25
+    },
+    "gsm8k_10": {
+      "accuracy": 0.9,
+      "correct": 9,
+      "total": 10
+    },
+    "variable_tracking": [
+      {
+        "ctx_len": 32768,
+        "accuracy": 1.0,
+        "prefill_s": 28.79543534052209,
+        "decode_ms_per_tok": 100.41686050050582,
+        "peak_vram_mib": 4618.76904296875
+      },
+      {
+        "ctx_len": 131072,
+        "accuracy": 0.0,
+        "prefill_s": 202.5656877690344,
+        "decode_ms_per_tok": 203.61776573505875,
+        "peak_vram_mib": 9425.94287109375
+      }
+    ],
+    "common_words": [
+      {
+        "ctx_len": 32768,
+        "recall": 0.0,
+        "prefill_s": 21.895490160997724,
+        "decode_ms_per_tok": 83.85551838681192,
+        "peak_vram_mib": 4453.62646484375
+      },
+      {
+        "ctx_len": 131072,
+        "recall": 0.0,
+        "prefill_s": 151.76484743400943,
+        "decode_ms_per_tok": 169.37623329032513,
+        "peak_vram_mib": 8068.14453125
+      }
+    ],
+    "codebase_qa": [
+      {
+        "ctx_len": 32768,
+        "accuracy": 0.25,
+        "prefill_s": 27.94515322498046,
+        "decode_ms_per_tok": 99.24041336164512,
+        "peak_vram_mib": 4619.01904296875
+      },
+      {
+        "ctx_len": 131072,
+        "accuracy": 1.0,
+        "prefill_s": 201.86372470203787,
+        "decode_ms_per_tok": 200.0549767869822,
+        "peak_vram_mib": 9427.58349609375
+      }
+    ]
+  },
+  "ssa": {
+    "mode": "ssa",
+    "code_ppl": {
+      "nll": 0.3928834114137735,
+      "ppl": 1.481245682921636,
+      "num_tokens": 16383.0
+    },
+    "arc_easy_25": {
+      "accuracy": 1.0,
+      "correct": 25,
+      "total": 25
+    },
+    "gsm8k_10": {
+      "accuracy": 0.7,
+      "correct": 7,
+      "total": 10
+    },
+    "variable_tracking": [
+      {
+        "ctx_len": 32768,
+        "accuracy": 1.0,
+        "prefill_s": 20.12024890599423,
+        "decode_ms_per_tok": 70.58399963231446,
+        "peak_vram_mib": 3963.10888671875
+      },
+      {
+        "ctx_len": 131072,
+        "accuracy": 1.0,
+        "prefill_s": 81.7294402779662,
+        "decode_ms_per_tok": 73.59305166949828,
+        "peak_vram_mib": 3964.0966796875
+      }
+    ],
+    "common_words": [
+      {
+        "ctx_len": 32768,
+        "recall": 0.0,
+        "prefill_s": 16.216593360499246,
+        "decode_ms_per_tok": 64.88051641950263,
+        "peak_vram_mib": 3963.10888671875
+      },
+      {
+        "ctx_len": 131072,
+        "recall": 0.0,
+        "prefill_s": 67.73039960395545,
+        "decode_ms_per_tok": 67.9859543865126,
+        "peak_vram_mib": 3964.7373046875
+      }
+    ],
+    "codebase_qa": [
+      {
+        "ctx_len": 32768,
+        "accuracy": 0.75,
+        "prefill_s": 20.79021811898565,
+        "decode_ms_per_tok": 71.76955823385295,
+        "peak_vram_mib": 3963.10888671875
+      },
+      {
+        "ctx_len": 131072,
+        "accuracy": 1.0,
+        "prefill_s": 81.35908425500384,
+        "decode_ms_per_tok": 63.83711442554449,
+        "peak_vram_mib": 3964.72509765625
+      }
+    ]
+  }
+}

@@ -1,0 +1,53 @@
+{
+  "model": "Qwen/Qwen4-35B-A3B-FP8",
+  "load_s": 356.6936250560102,
+  "allocated_gib": 55.17575931549072,
+  "reserved_gib": 55.98828125,
+  "sanity": {
+    "prefill_s": 30.250347845023498,
+    "decode_ms_per_tok": 75.34706546381736,
+    "peak_vram_mib": 292.80419921875
+  },
+  "cells": [
+    {
+      "context_length": 4096,
+      "depth": 0.1,
+      "accuracy": 1.0,
+      "prefill_s": 17.07136632897891,
+      "decode_ms_per_tok": 55.22156366690372,
+      "peak_vram_mib": 2092.93310546875,
+      "target": "251068",
+      "decoded": " 251068.\nThe sky is blue. The sun"
+    },
+    {
+      "context_length": 4096,
+      "depth": 0.5,
+      "accuracy": 1.0,
+      "prefill_s": 2.1728627330157906,
+      "decode_ms_per_tok": 70.85345100301008,
+      "peak_vram_mib": 2092.93310546875,
+      "target": "551839",
+      "decoded": " 551839.\nsky is blue. The sun is"
+    },
+    {
+      "context_length": 4096,
+      "depth": 0.9,
+      "accuracy": 1.0,
+      "prefill_s": 2.8183408069889992,
+      "decode_ms_per_tok": 74.69153680140153,
+      "peak_vram_mib": 2092.93310546875,
+      "target": "322546",
+      "decoded": " 322546.  The grass is green. The sky"
+    },
+    {
+      "context_length": 32768,
+      "depth": 0.5,
+      "accuracy": 1.0,
+      "prefill_s": 27.718020758999046,
+      "decode_ms_per_tok": 104.8027204698883,
+      "peak_vram_mib": 2670.43310546875,
+      "target": "397183",
+      "decoded": " 397183.  . Here we go. There and"
+    }
+  ]
+}

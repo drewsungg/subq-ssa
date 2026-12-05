@@ -1,0 +1,80 @@
+{
+  "native": {
+    "mode": "native",
+    "code_ppl": {
+      "nll": 0.38083589182802907,
+      "ppl": 1.4635074121753533,
+      "num_tokens": 16383.0
+    },
+    "gsm8k_10": {
+      "accuracy": 0.9,
+      "correct": 9,
+      "total": 10,
+      "misses": [
+        {
+          "idx": 8,
+          "gold": "45",
+          "pred": "-115",
+          "tail": "drove 80 * 3.5 = 280 miles in the last 3.5 hours.  So he drove 15 + 280 = 295 miles towards home.  That means he is 180 - 295 = -115 miles from home.\n#### -115\n"
+        }
+      ]
+    },
+    "common_words": [
+      {
+        "ctx_len": 32768,
+        "recall": 1.0,
+        "prefill_s": 24.419845913507743,
+        "decode_ms_per_tok": 95.94697617997534,
+        "peak_vram_mib": 4537.93896484375,
+        "sample_output": "\ncode_01388, code_01856, code_00542\n\nThe three most frequent codewords are: code_01388, code_0185"
+      },
+      {
+        "ctx_len": 131072,
+        "recall": 1.0,
+        "prefill_s": 161.4417883870192,
+        "decode_ms_per_tok": 188.96960755289987,
+        "peak_vram_mib": 8522.37890625,
+        "sample_output": "\nWe need to count frequencies of codewords in this long list. The most frequent ones appear to be code_07610, code_03232, code_02146, code_"
+      }
+    ]
+  },
+  "ssa": {
+    "mode": "ssa",
+    "code_ppl": {
+      "nll": 0.3989629880177612,
+      "ppl": 1.4902784594267624,
+      "num_tokens": 16383.0
+    },
+    "gsm8k_10": {
+      "accuracy": 0.9,
+      "correct": 9,
+      "total": 10,
+      "misses": [
+        {
+          "idx": 8,
+          "gold": "45",
+          "pred": "85",
+          "tail": "ds home.  He drove 80 * 3.5 = 280 miles towards home.  So he drove 280 - 15 = 265 miles towards home.  That means he is 265 - 180 = 85 miles from home.\n#### 85\n"
+        }
+      ]
+    },
+    "common_words": [
+      {
+        "ctx_len": 32768,
+        "recall": 1.0,
+        "prefill_s": 17.935157861502375,
+        "decode_ms_per_tok": 76.68197645676976,
+        "peak_vram_mib": 3964.40185546875,
+        "sample_output": "\ncode_01856, code_01388, code_00542\n# 10000000000000000000"
+      },
+      {
+        "ctx_len": 131072,
+        "recall": 0.0,
+        "prefill_s": 71.77853671595221,
+        "decode_ms_per_tok": 72.96018608464324,
+        "peak_vram_mib": 3964.0185546875,
+        "sample_output": "\nWe need to count frequencies of codewords in this long stream.\n\nLet me scan for repeated ones. Notable candidates: code_01207 appears twice (seen \"code_01207\" "
+      }
+    ]
+  }
+}
