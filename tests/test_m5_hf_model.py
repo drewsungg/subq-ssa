@@ -374,3 +374,44 @@ def test_head_dim_256_partial_rope_and_q_gate_parity(cuda_device: torch.device) 
     assert out_pre.shape == (bsz, 128, hidden) and torch.isfinite(out_pre).all()
     assert out_dec.shape == (bsz, 1, hidden) and torch.isfinite(out_dec).all()
     assert cache.get_seq_length() == 129
+
+
+def test_inplace_yarn_for_partial_mrope_rotary_emb() -> None:
+    """Verify apply_yarn updates partial/M-RoPE modules in-place without losing mrope_section."""
+    from types import SimpleNamespace
+
+    class _MockMRoPE(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.register_buffer("inv_freq", torch.ones(32, dtype=torch.float32), persistent=False)
+            self.attention_scaling = 1.0
+            self.max_seq_len_cached = 1_048_576
+            self.mrope_section = [11, 11, 10]
+
+    class _MockModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.config = SimpleNamespace(
+                hidden_size=256,
+                max_position_embeddings=1_048_576,
+                rope_parameters={"rope_theta": 10_000_000.0, "partial_rotary_factor": 0.25},
+                layer_types=[],
+                _attn_implementation="sdpa",
+            )
+            self.model = SimpleNamespace(layers=[], rotary_emb=_MockMRoPE())
+
+    m = _MockModel()
+    cfg = SSAConfig(
+        num_hidden_layers=1,
+        num_attention_heads=16,
+        num_key_value_heads=2,
+        head_dim=256,
+        max_context_length=4_194_304,
+    )
+    patch_hf_model_with_ssa(m, cfg, apply_yarn=True)
+    rot = m.model.rotary_emb
+    assert rot.mrope_section == [11, 11, 10]
+    assert rot.inv_freq.shape == (32,)
+    assert rot.attention_scaling > 1.0
+    assert rot.max_seq_len_cached == 4_194_304
+    assert m.config.max_position_embeddings == 4_194_304

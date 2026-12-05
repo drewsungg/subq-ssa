@@ -11,7 +11,7 @@ from transformers.cache_utils import Cache, DynamicCache
 
 from models.config import SSAConfig
 from models.kv_cache import SSAKVCache
-from models.rope_yarn import YaRNRotaryEmbedding
+from models.rope_yarn import YaRNRotaryEmbedding, compute_yarn_inv_freq
 from models.ssa_attention import SSAAttention
 
 
@@ -147,13 +147,33 @@ def patch_hf_model_with_ssa(
             if orig_max_position_embeddings is None
             else orig_max_position_embeddings
         )
-        backbone.rotary_emb = YaRNRotaryEmbedding(
-            head_dim=ssa_config.head_dim,
-            base=rope_theta,
-            original_max_position_embeddings=orig_max_pos,
-            max_position_embeddings=ssa_config.max_context_length,
-            ssa_active_tokens=ssa_active_tokens,
+        partial_rotary_factor = float(
+            rope_params.get(
+                "partial_rotary_factor", getattr(text_cfg, "partial_rotary_factor", 1.0)
+            )
         )
+        rotary_dim = int(ssa_config.head_dim * partial_rotary_factor)
+        if hasattr(backbone.rotary_emb, "mrope_section") or partial_rotary_factor < 1.0:
+            inv_freq, attn_scale = compute_yarn_inv_freq(
+                head_dim=rotary_dim,
+                base=rope_theta,
+                original_max_position_embeddings=orig_max_pos,
+                max_position_embeddings=ssa_config.max_context_length,
+                ssa_active_tokens=ssa_active_tokens,
+            )
+            rot_mod = backbone.rotary_emb
+            ref_inv = rot_mod.inv_freq
+            rot_mod.inv_freq = inv_freq.to(device=ref_inv.device, dtype=ref_inv.dtype)
+            rot_mod.attention_scaling = attn_scale
+            rot_mod.max_seq_len_cached = ssa_config.max_context_length
+        else:
+            backbone.rotary_emb = YaRNRotaryEmbedding(
+                head_dim=ssa_config.head_dim,
+                base=rope_theta,
+                original_max_position_embeddings=orig_max_pos,
+                max_position_embeddings=ssa_config.max_context_length,
+                ssa_active_tokens=ssa_active_tokens,
+            )
         text_cfg.max_position_embeddings = ssa_config.max_context_length
 
     model._ssa_config = ssa_config  # type: ignore[attr-defined]
