@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Any
 
 import torch
 import torch.nn as nn
-from transformers.cache_utils import Cache
+from transformers.cache_utils import Cache, DynamicCache
 
 from models.config import SSAConfig
 from models.kv_cache import SSAKVCache
@@ -59,6 +60,20 @@ class HFSSACache(Cache):
         raise NotImplementedError("Beam search >1 reordering not yet supported for SSAKVCache.")
 
 
+class HybridHFSSACache(DynamicCache):
+    """Hybrid HF DynamicCache for models mixing linear_attention (DeltaNet) + Open-SSA."""
+
+    def __init__(self, config: Any, ssa_cache: SSAKVCache) -> None:
+        super().__init__(config=config)
+        self._open_ssa_cache = ssa_cache
+
+    def get_seq_length(self, layer_idx: int = 0) -> int:
+        return self._open_ssa_cache.seq_len(0)
+
+    def get_mask_sizes(self, query_length: int, layer_idx: int) -> tuple[int, int]:
+        return self.get_seq_length(layer_idx) + query_length, 0
+
+
 def _resolve_text_backbone_and_config(model: nn.Module):
     """Resolve text backbone module and text config for both CausalLM and multimodal VL/MoE models."""
     inner = model.model if hasattr(model, "model") else model
@@ -102,10 +117,10 @@ def patch_hf_model_with_ssa(
         if idx not in target_set:
             continue
         orig_attn = layer.self_attn
-        has_q_gate = (
-            getattr(orig_attn.q_proj, "out_features", 0)
-            == ssa_config.num_attention_heads * ssa_config.head_dim * 2
-        )
+        q_out_dim = getattr(orig_attn.q_proj, "out_features", None)
+        if q_out_dim is None and hasattr(orig_attn.q_proj, "weight"):
+            q_out_dim = int(orig_attn.q_proj.weight.shape[0])
+        has_q_gate = q_out_dim == ssa_config.num_attention_heads * ssa_config.head_dim * 2
         layer.self_attn = SSAAttention(
             ssa_config=ssa_config,
             layer_idx=idx,
@@ -154,10 +169,10 @@ def create_ssa_cache_for_model(
     gpu_hot_blocks_per_head: int | None = None,
     allocate_landmarks: bool | None = None,
     duo_head_mask: torch.Tensor | None = None,
-) -> HFSSACache:
-    """Create a matching HFSSACache on the model's device."""
+) -> HFSSACache | HybridHFSSACache:
+    """Create a matching HFSSACache (or HybridHFSSACache for DeltaNet+SSA) on the model's device."""
     ref_param = next(model.parameters())
-    backbone, _ = _resolve_text_backbone_and_config(model)
+    backbone, text_cfg = _resolve_text_backbone_and_config(model)
     num_layers = getattr(model, "_ssa_num_layers", len(backbone.layers))
     ssa_cache = SSAKVCache(
         config=ssa_config,
@@ -169,4 +184,7 @@ def create_ssa_cache_for_model(
         allocate_landmarks=allocate_landmarks,
         duo_head_mask=duo_head_mask,
     )
+    layer_types = getattr(text_cfg, "layer_types", None)
+    if layer_types is not None and "linear_attention" in layer_types:
+        return HybridHFSSACache(config=text_cfg, ssa_cache=ssa_cache)
     return HFSSACache(ssa_cache)

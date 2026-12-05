@@ -80,7 +80,14 @@ class SSAAttention(nn.Module):
 
         ref_param = next(q_proj.parameters(), None)
         dev = ref_param.device if ref_param is not None else torch.device("cpu")
-        dt = ref_param.dtype if ref_param is not None else torch.bfloat16
+        dt = (
+            ref_param.dtype
+            if (
+                ref_param is not None
+                and ref_param.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            )
+            else torch.bfloat16
+        )
 
         self.router = HierarchicalBlockRouter(
             ssa_config, superblock_threshold=superblock_threshold
