@@ -8,7 +8,11 @@ import torch
 import triton
 import triton.language as tl
 
-from kernels.ssa_fwd_triton import select_fwd_tile_config
+from kernels.ssa_fwd_triton import (
+    _PREFILL_AUTOTUNE_CONFIGS,
+    _prune_prefill_configs,
+    select_decode_num_splits,
+)
 
 _FP8_E4M3_MAX = 448.0
 
@@ -285,6 +289,11 @@ def ssa_paged_attention_ref(
     return out
 
 
+@triton.autotune(
+    configs=_PREFILL_AUTOTUNE_CONFIGS,
+    key=["D", "BLOCK_N", "Q_BLOCK_SIZE", "IS_FP8", "DOT_PRECISION"],
+    prune_configs_by={"early_config_prune": _prune_prefill_configs},
+)
 @triton.jit
 def _ssa_paged_prefill_fwd_kernel(
     Q_ptr,
@@ -669,7 +678,11 @@ def ssa_paged_attention_fwd_triton(
         l_1 = logical_indices[:, :, 0, :].contiguous()
         n_steps = (l_1 >= 0).sum(dim=-1).to(torch.int32).contiguous()
         k_tot = s_1.shape[-1]
-        num_splits = (1 if k_tot <= 8 else 4) if decode_num_splits is None else decode_num_splits
+        num_splits = (
+            select_decode_num_splits(q.device, bsz, h_kv, k_tot)
+            if decode_num_splits is None
+            else decode_num_splits
+        )
 
         q_1 = q[:, 0, :, :].contiguous()
         o_part = torch.empty((bsz, h_q, num_splits, d), device=q.device, dtype=torch.float32)
@@ -748,10 +761,8 @@ def ssa_paged_attention_fwd_triton(
         n_steps = (logical_indices >= 0).sum(dim=-1).to(torch.int32).contiguous()
         out = torch.empty_like(q)
         lse = torch.empty((bsz, h_q, n_q), device=q.device, dtype=torch.float32)
-        block_m, num_stages, num_warps = select_fwd_tile_config(
-            q.device, q.dtype, block_size, qb, d
-        )
-        _ssa_paged_prefill_fwd_kernel[(triton.cdiv(n_q, block_m), bsz * h_q)](
+        grid = lambda meta: (triton.cdiv(n_q, meta["BLOCK_M"]), bsz * h_q)
+        _ssa_paged_prefill_fwd_kernel[grid](
             q,
             k_pool,
             v_pool,
@@ -802,14 +813,11 @@ def ssa_paged_attention_fwd_triton(
             h_q,
             g,
             Q_BLOCK_SIZE=qb,
-            BLOCK_M=block_m,
             BLOCK_N=block_size,
             BLOCK_D=block_d,
             CAUSAL=causal,
             IS_FP8=is_fp8,
             DOT_PRECISION=dot_precision,
-            num_stages=num_stages,
-            num_warps=num_warps,
         )
 
     if return_lse:

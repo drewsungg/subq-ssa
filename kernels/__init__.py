@@ -25,13 +25,22 @@ from .reference import (
     ssa_sliding_window_ref,
     ssa_sparse_attention_ref,
 )
-from .routing_triton import compute_block_envelopes_triton, envelope_block_scores_triton
+from .routing_triton import (
+    box_envelope_block_scores_gqa_triton,
+    box_envelope_superblock_fine_gqa_triton,
+    compute_block_envelopes_triton,
+    envelope_block_scores_triton,
+)
 from .ssa_bwd_triton import (
     InvertedCSRWorklist,
     build_inverted_csr_worklist,
     ssa_sparse_attention_bwd_triton,
 )
-from .ssa_fwd_triton import select_fwd_tile_config, ssa_sparse_attention_fwd_triton
+from .ssa_fwd_triton import (
+    select_decode_num_splits,
+    select_fwd_tile_config,
+    ssa_sparse_attention_fwd_triton,
+)
 
 _HF_KERNELS_MOD: ModuleType | None = None
 
@@ -76,6 +85,8 @@ __all__ = [
     "InvertedCSRWorklist",
     "SSAReferenceAttention",
     "SSASparseAttentionFn",
+    "box_envelope_block_scores_gqa_triton",
+    "box_envelope_superblock_fine_gqa_triton",
     "build_inverted_csr_worklist",
     "compute_block_envelopes_triton",
     "dequantize_k_block_ref",
@@ -86,6 +97,7 @@ __all__ = [
     "quantize_kv_blocks_triton",
     "quantize_tensor_per_block_fp8",
     "quantize_v_block_ref",
+    "select_decode_num_splits",
     "select_fwd_tile_config",
     "ssa_compressed_attention_ref",
     "ssa_paged_attention_fwd_triton",

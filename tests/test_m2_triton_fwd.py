@@ -376,3 +376,79 @@ def test_triton_box_envelope_gqa_and_2level_sparse_routing_parity(
         assert torch.equal(r_fast.block_indices, r_std.block_indices)
         for h in range(h_kv):
             assert 2 in r_fast.block_indices[0, h, -1].tolist()
+
+
+def test_hopper_sm90_autotune_pruning_and_decode_splits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Hopper (sm_90, 228 KiB SMEM, 132 SMs) autotune pruning & Split-KV scaling."""
+    from types import SimpleNamespace
+
+    from kernels.routing_triton import (
+        _BOX_GQA_AUTOTUNE_CONFIGS,
+        _BOX_SB_AUTOTUNE_CONFIGS,
+        _prune_box_gqa_configs,
+        _prune_box_sb_configs,
+    )
+    from kernels.ssa_fwd_triton import (
+        _PREFILL_AUTOTUNE_CONFIGS,
+        _prune_prefill_configs,
+        select_decode_num_splits,
+    )
+
+    monkeypatch.delenv("SUBQ_SSA_AUTOTUNE", raising=False)
+    h100_props = SimpleNamespace(
+        major=9,
+        minor=0,
+        multi_processor_count=132,
+        shared_memory_per_block=49_152,
+        shared_memory_per_block_optin=232_448,
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _dev: h100_props)
+
+    dummy_bf16 = torch.empty((1,), dtype=torch.bfloat16)
+
+    # 1. Prefill pruning enforces BLOCK_M <= Q_BLOCK_SIZE and returns multi-config Hopper list
+    pruned_64 = _prune_prefill_configs(
+        _PREFILL_AUTOTUNE_CONFIGS,
+        {"Q_ptr": dummy_bf16},
+        Q_BLOCK_SIZE=64,
+        BLOCK_N=64,
+        BLOCK_D=128,
+        IS_FP8=False,
+    )
+    assert len(pruned_64) >= 4
+    assert all(cfg.kwargs["BLOCK_M"] <= 64 and 64 % cfg.kwargs["BLOCK_M"] == 0 for cfg in pruned_64)
+    assert any(cfg.num_stages >= 3 for cfg in pruned_64)
+
+    pruned_128 = _prune_prefill_configs(
+        _PREFILL_AUTOTUNE_CONFIGS,
+        {"Q_ptr": dummy_bf16},
+        Q_BLOCK_SIZE=128,
+        BLOCK_N=64,
+        BLOCK_D=128,
+        IS_FP8=False,
+    )
+    assert any(cfg.kwargs["BLOCK_M"] == 128 for cfg in pruned_128)
+
+    # 2. Box-envelope GQA routing unlocks larger Hopper (64, 128) & (64, 64) tiles on 228 KiB SMEM
+    pruned_box = _prune_box_gqa_configs(
+        _BOX_GQA_AUTOTUNE_CONFIGS,
+        {"Q_min_ptr": dummy_bf16},
+        BLOCK_D=128,
+    )
+    assert len(pruned_box) >= 4
+    assert any(cfg.kwargs["BLOCK_M"] == 64 and cfg.kwargs["BLOCK_K"] == 128 for cfg in pruned_box)
+
+    pruned_sb = _prune_box_sb_configs(
+        _BOX_SB_AUTOTUNE_CONFIGS,
+        {"Q_min_ptr": dummy_bf16},
+        BLOCK_G=16,
+        BLOCK_D=128,
+        BLOCKS_PER_SB=64,
+    )
+    assert len(pruned_sb) >= 4
+    assert any(cfg.kwargs["BLOCK_K"] == 64 and cfg.num_stages == 2 for cfg in pruned_sb)
+
+    # 3. Split-KV decode scales up to saturate H100's 132 SMs (Qwen2.5-7B h_kv=4 -> 18 splits; 14B h_kv=8 -> 16 splits)
+    assert select_decode_num_splits(torch.device("cpu"), bsz=1, h_kv=4, k_tot=74) == 18
+    assert select_decode_num_splits(torch.device("cpu"), bsz=1, h_kv=8, k_tot=74) == 16
+    assert select_decode_num_splits(torch.device("cpu"), bsz=1, h_kv=4, k_tot=8) == 1

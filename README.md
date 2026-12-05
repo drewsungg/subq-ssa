@@ -8,7 +8,7 @@ An open-source, reproducible ultra-long-context language model architecture insp
 - **Sublinear 3-Tier Paged KV Cache:** FP8 (per-channel K / per-token V) hot pool + compressed routing index + `unified_zero_copy` (DGX Spark), `offload_lossless` (discrete GPU + pinned host RAM), or `evict_sublinear` policies.
 - **Qwen Donor Surgery:** Non-invasive Hugging Face attention patching (`Qwen/Qwen3-8B` baseline & `Qwen/Qwen4-35B-A3B-FP8` hybrid DeltaNet+QSA) with YaRN RoPE scaling for 1M–4M token contexts.
 
-> **Latest Benchmarks & Technical Report:** See [**`docs/EXPERIMENTS.md`**](docs/EXPERIMENTS.md) (backed by raw outputs in [`docs/results/`](docs/results/)) — **`59.15×` kernel / `50.08×` E2E** speedup over PyTorch SDPA at **1,048,576 tokens**, **`3.01×` TTFT / `6.58×` decode** on `Qwen4-35B-A3B-FP8` at 128K (`100%` on 4-hop VT vs. `0%` native), and **live `1,048,576`-token (1M) lossless inference** (`100%` passkey, flat `1,650.5 tok/s` prefill, `7.28 tok/s` decode, `10.40 GiB` FP8 KV on a single DGX Spark).
+> **Early Spark Benchmarks & Engineering Log (WIP — H100 long-context accuracy & router recall verification in progress):** See [**`docs/EXPERIMENTS.md`**](docs/EXPERIMENTS.md) (raw outputs in [`docs/results/`](docs/results/)) — **`59.15×` kernel / `50.08×` E2E** speedup over PyTorch SDPA at **1,048,576 tokens**, **`3.01×` TTFT / `6.58×` decode** on `Qwen4-35B-A3B-FP8` at 128K, and live **`1,048,576`-token (1M)** un-evicted FP8 KV single-needle passkey inference (`1,650.5 tok/s` prefill, `7.28 tok/s` decode, `10.40 GiB` FP8 KV on DGX Spark).
 
 ## Quickstart
 

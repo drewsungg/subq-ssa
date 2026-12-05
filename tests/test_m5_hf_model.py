@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import gc
 import math
+from pathlib import Path
 import time
 
 import pytest
@@ -376,14 +377,14 @@ def test_head_dim_256_partial_rope_and_q_gate_parity(cuda_device: torch.device) 
     assert cache.get_seq_length() == 129
 
 
-def test_inplace_yarn_for_partial_mrope_rotary_emb() -> None:
-    """Verify apply_yarn updates partial/M-RoPE modules in-place without losing mrope_section."""
+def test_qwen4_native_1m_mrope_not_mutated_by_yarn() -> None:
+    """Verify Qwen4 M-RoPE / native-1M configs are never mutated when apply_yarn=True."""
     from types import SimpleNamespace
 
     class _MockMRoPE(torch.nn.Module):
         def __init__(self) -> None:
             super().__init__()
-            self.register_buffer("inv_freq", torch.ones(32, dtype=torch.float32), persistent=False)
+            self.register_buffer("inv_freq", torch.arange(1, 33, dtype=torch.float32), persistent=False)
             self.attention_scaling = 1.0
             self.max_seq_len_cached = 1_048_576
             self.mrope_section = [11, 11, 10]
@@ -393,6 +394,8 @@ def test_inplace_yarn_for_partial_mrope_rotary_emb() -> None:
             super().__init__()
             self.config = SimpleNamespace(
                 hidden_size=256,
+                num_attention_heads=16,
+                head_dim=256,
                 max_position_embeddings=1_048_576,
                 rope_parameters={"rope_theta": 10_000_000.0, "partial_rotary_factor": 0.25},
                 layer_types=[],
@@ -401,17 +404,89 @@ def test_inplace_yarn_for_partial_mrope_rotary_emb() -> None:
             self.model = SimpleNamespace(layers=[], rotary_emb=_MockMRoPE())
 
     m = _MockModel()
+    orig_inv = m.model.rotary_emb.inv_freq.clone()
     cfg = SSAConfig(
         num_hidden_layers=1,
         num_attention_heads=16,
         num_key_value_heads=2,
         head_dim=256,
-        max_context_length=4_194_304,
+        max_context_length=1_048_576,
     )
     patch_hf_model_with_ssa(m, cfg, apply_yarn=True)
     rot = m.model.rotary_emb
+    assert torch.equal(rot.inv_freq, orig_inv)
+    assert rot.attention_scaling == 1.0
     assert rot.mrope_section == [11, 11, 10]
-    assert rot.inv_freq.shape == (32,)
-    assert rot.attention_scaling > 1.0
-    assert rot.max_seq_len_cached == 4_194_304
-    assert m.config.max_position_embeddings == 4_194_304
+
+
+def test_qwen25_dense_model_patch_and_dual_chunk_yarn_parity(cuda_device: torch.device) -> None:
+    """Verify pure-dense Qwen2ForCausalLM (bias=True, no qk_norm, dual_chunk_attention_config) parity."""
+    from transformers import Qwen2Config, Qwen2ForCausalLM
+    from models.hf_patch import apply_yarn_to_hf_model, get_effective_orig_max_position_embeddings
+
+    q2_cfg = Qwen2Config(
+        vocab_size=512,
+        hidden_size=256,
+        intermediate_size=512,
+        num_hidden_layers=2,
+        num_attention_heads=8,
+        num_key_value_heads=2,
+        max_position_embeddings=1_010_000,
+        rope_parameters={"rope_type": "default", "rope_theta": 10_000_000.0},
+    )
+    q2_cfg.dual_chunk_attention_config = {
+        "chunk_size": 262_144,
+        "local_size": 8192,
+        "original_max_position_embeddings": 262_144,
+    }
+    assert get_effective_orig_max_position_embeddings(q2_cfg) == 262_144
+
+    model_dense = Qwen2ForCausalLM(q2_cfg).to(device=cuda_device, dtype=torch.bfloat16).eval()
+    model_ssa = copy.deepcopy(model_dense).eval()
+
+    # Apples-to-apples YaRN above 262K horizon (skipped when <= 262K, applied when > 262K)
+    assert apply_yarn_to_hf_model(model_dense, max_context_length=262_144) is False
+    assert apply_yarn_to_hf_model(model_dense, max_context_length=1_048_576) is True
+    assert apply_yarn_to_hf_model(model_ssa, max_context_length=1_048_576) is True
+    assert isinstance(model_dense.model.rotary_emb, YaRNRotaryEmbedding)
+    assert isinstance(model_ssa.model.rotary_emb, YaRNRotaryEmbedding)
+
+    seq_len = 256
+    ssa_cfg = SSAConfig(
+        num_hidden_layers=2,
+        num_attention_heads=8,
+        num_key_value_heads=2,
+        head_dim=32,
+        qk_norm=False,
+        block_size=32,
+        superblock_size=128,
+        n_sink_blocks=1,
+        n_window_blocks=2,
+        k_min=1,
+        k_max=8,
+        router_type="envelope",
+        envelope_lambda=1.0,
+        fusion_mode="unified",
+        kv_dtype="bf16",
+        kv_backend="unified_zero_copy",
+        enable_duo_attention=False,
+        max_context_length=1_048_576,
+    )
+    patch_hf_model_with_ssa(model_ssa, ssa_cfg, apply_yarn=False)
+    assert getattr(model_ssa, "_ssa_num_layers", 0) == 2
+    assert model_ssa.model.layers[0].self_attn.q_proj.bias is not None
+    assert model_ssa.model.layers[0].self_attn.q_norm is None
+
+    input_ids = torch.randint(0, 512, (1, seq_len), device=cuda_device)
+    with torch.no_grad():
+        logits_dense = model_dense(input_ids, use_cache=False).logits
+        cache = create_ssa_cache_for_model(model_ssa, ssa_cfg, batch_size=1, max_seq_len=512)
+        logits_ssa = model_ssa(input_ids, cache=cache, use_cache=True).logits
+    assert torch.allclose(logits_ssa, logits_dense, atol=2e-2, rtol=2e-2)
+
+    # Verify Qwen2.5-7B/14B-1M YAML configs parse cleanly
+    repo_root = Path(__file__).resolve().parents[1]
+    c7 = SSAConfig.from_yaml(repo_root / "configs" / "ssa_qwen25_7b_1m.yaml")
+    c14 = SSAConfig.from_yaml(repo_root / "configs" / "ssa_qwen25_14b_1m.yaml")
+    assert (c7.num_hidden_layers, c7.num_attention_heads, c7.num_key_value_heads) == (28, 28, 4)
+    assert (c14.num_hidden_layers, c14.num_attention_heads, c14.num_key_value_heads) == (48, 40, 8)

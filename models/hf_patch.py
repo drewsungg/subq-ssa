@@ -11,7 +11,7 @@ from transformers.cache_utils import Cache, DynamicCache
 
 from models.config import SSAConfig
 from models.kv_cache import SSAKVCache
-from models.rope_yarn import YaRNRotaryEmbedding, compute_yarn_inv_freq
+from models.rope_yarn import YaRNRotaryEmbedding
 from models.ssa_attention import SSAAttention
 
 
@@ -83,6 +83,64 @@ def _resolve_text_backbone_and_config(model: nn.Module):
     return backbone, text_cfg
 
 
+def get_effective_orig_max_position_embeddings(text_cfg: Any) -> int:
+    """Resolve true native RoPE horizon (respecting Qwen2.5-1M dual_chunk_attention_config)."""
+    dca = getattr(text_cfg, "dual_chunk_attention_config", None)
+    if isinstance(dca, dict) and "original_max_position_embeddings" in dca:
+        return int(dca["original_max_position_embeddings"])
+    return int(getattr(text_cfg, "max_position_embeddings", 32_768))
+
+
+def apply_yarn_to_hf_model(
+    model: nn.Module,
+    max_context_length: int,
+    *,
+    orig_max_position_embeddings: int | None = None,
+    ssa_active_tokens: int | None = None,
+) -> bool:
+    """Apply YaRN RoPE scaling to a HF model (usable on BOTH dense FA2 baselines and Open-SSA).
+
+    Returns True if YaRN was applied, or False when skipped because the model uses M-RoPE
+    (e.g., Qwen4 native 1M) or already natively supports `max_context_length`.
+    """
+    backbone, text_cfg = _resolve_text_backbone_and_config(model)
+    if not hasattr(backbone, "rotary_emb") or text_cfg is None:
+        return False
+    if hasattr(backbone.rotary_emb, "mrope_section"):
+        # Preserve native M-RoPE (e.g., Qwen4-35B-A3B already supports 1,048,576 natively)
+        return False
+
+    orig_max_pos = (
+        get_effective_orig_max_position_embeddings(text_cfg)
+        if orig_max_position_embeddings is None
+        else int(orig_max_position_embeddings)
+    )
+    if max_context_length <= orig_max_pos:
+        return False
+
+    rope_params = getattr(text_cfg, "rope_parameters", None) or {}
+    rope_theta = float(
+        rope_params.get("rope_theta", getattr(text_cfg, "rope_theta", 1_000_000.0))
+    )
+    head_dim = int(
+        getattr(text_cfg, "head_dim", None)
+        or (int(text_cfg.hidden_size) // int(text_cfg.num_attention_heads))
+    )
+    yarn_emb = YaRNRotaryEmbedding(
+        head_dim=head_dim,
+        base=rope_theta,
+        original_max_position_embeddings=orig_max_pos,
+        max_position_embeddings=max_context_length,
+        ssa_active_tokens=ssa_active_tokens,
+    )
+    ref_param = next(backbone.parameters(), None)
+    if ref_param is not None:
+        yarn_emb = yarn_emb.to(device=ref_param.device)
+    backbone.rotary_emb = yarn_emb
+    text_cfg.max_position_embeddings = max_context_length
+    return True
+
+
 def patch_hf_model_with_ssa(
     model: nn.Module,
     ssa_config: SSAConfig,
@@ -137,44 +195,13 @@ def patch_hf_model_with_ssa(
         )
         ssa_idx += 1
 
-    if apply_yarn and hasattr(backbone, "rotary_emb"):
-        rope_params = getattr(text_cfg, "rope_parameters", None) or {}
-        rope_theta = float(
-            rope_params.get("rope_theta", getattr(text_cfg, "rope_theta", 1_000_000.0))
+    if apply_yarn:
+        apply_yarn_to_hf_model(
+            model,
+            max_context_length=ssa_config.max_context_length,
+            orig_max_position_embeddings=orig_max_position_embeddings,
+            ssa_active_tokens=ssa_active_tokens,
         )
-        orig_max_pos = (
-            int(getattr(text_cfg, "max_position_embeddings", 32_768))
-            if orig_max_position_embeddings is None
-            else orig_max_position_embeddings
-        )
-        partial_rotary_factor = float(
-            rope_params.get(
-                "partial_rotary_factor", getattr(text_cfg, "partial_rotary_factor", 1.0)
-            )
-        )
-        rotary_dim = int(ssa_config.head_dim * partial_rotary_factor)
-        if hasattr(backbone.rotary_emb, "mrope_section") or partial_rotary_factor < 1.0:
-            inv_freq, attn_scale = compute_yarn_inv_freq(
-                head_dim=rotary_dim,
-                base=rope_theta,
-                original_max_position_embeddings=orig_max_pos,
-                max_position_embeddings=ssa_config.max_context_length,
-                ssa_active_tokens=ssa_active_tokens,
-            )
-            rot_mod = backbone.rotary_emb
-            ref_inv = rot_mod.inv_freq
-            rot_mod.inv_freq = inv_freq.to(device=ref_inv.device, dtype=ref_inv.dtype)
-            rot_mod.attention_scaling = attn_scale
-            rot_mod.max_seq_len_cached = ssa_config.max_context_length
-        else:
-            backbone.rotary_emb = YaRNRotaryEmbedding(
-                head_dim=ssa_config.head_dim,
-                base=rope_theta,
-                original_max_position_embeddings=orig_max_pos,
-                max_position_embeddings=ssa_config.max_context_length,
-                ssa_active_tokens=ssa_active_tokens,
-            )
-        text_cfg.max_position_embeddings = ssa_config.max_context_length
 
     model._ssa_config = ssa_config  # type: ignore[attr-defined]
     model._ssa_num_layers = ssa_idx  # type: ignore[attr-defined]

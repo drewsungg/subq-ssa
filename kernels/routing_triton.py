@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 
 import torch
 import triton
@@ -247,6 +248,59 @@ def envelope_block_scores_triton(
     return out
 
 
+_BOX_GQA_AUTOTUNE_CONFIGS = [
+    triton.Config({"BLOCK_M": 64, "BLOCK_K": 128}, num_stages=1, num_warps=8),
+    triton.Config({"BLOCK_M": 64, "BLOCK_K": 64}, num_stages=1, num_warps=8),
+    triton.Config({"BLOCK_M": 64, "BLOCK_K": 64}, num_stages=1, num_warps=4),
+    triton.Config({"BLOCK_M": 32, "BLOCK_K": 64}, num_stages=2, num_warps=4),
+    triton.Config({"BLOCK_M": 32, "BLOCK_K": 64}, num_stages=1, num_warps=4),
+    triton.Config({"BLOCK_M": 32, "BLOCK_K": 32}, num_stages=1, num_warps=4),
+    triton.Config({"BLOCK_M": 16, "BLOCK_K": 32}, num_stages=1, num_warps=4),
+    triton.Config({"BLOCK_M": 16, "BLOCK_K": 16}, num_stages=1, num_warps=4),
+]
+
+
+def _should_autotune(props) -> bool:
+    """Default to full Triton autotuning on Hopper (sm_90); opt-in via SUBQ_SSA_AUTOTUNE=1 elsewhere."""
+    env = os.environ.get("SUBQ_SSA_AUTOTUNE")
+    if env is not None:
+        return env.strip().lower() in ("1", "true", "yes", "on")
+    return int(props.major) == 9
+
+
+def _prune_box_gqa_configs(configs, named_args, **kwargs):
+    """Prune box-envelope GQA autotune configs by exact 4-quadrant SMEM footprint."""
+    all_args = {**named_args, **kwargs}
+    q_tensor = all_args["Q_min_ptr"]
+    bd = int(all_args["BLOCK_D"])
+    props = torch.cuda.get_device_properties(q_tensor.device)
+    smem_limit = int(
+        getattr(props, "shared_memory_per_block_optin", props.shared_memory_per_block)
+    )
+    budget = int(smem_limit * 0.97)
+    elem_bytes = q_tensor.element_size()
+
+    pruned = []
+    for cfg in configs:
+        bm = int(cfg.kwargs["BLOCK_M"])
+        bk = int(cfg.kwargs["BLOCK_K"])
+        stages = int(cfg.num_stages)
+        # 4 clamped quadrants across Q and K tiles
+        sram_bytes = elem_bytes * bd * (bm + bk) * 4 * max(1, stages)
+        if sram_bytes <= budget:
+            pruned.append(cfg)
+    if not pruned:
+        return [triton.Config({"BLOCK_M": 16, "BLOCK_K": 16}, num_stages=1, num_warps=4)]
+    if _should_autotune(props):
+        return pruned
+    return pruned[:1]
+
+
+@triton.autotune(
+    configs=_BOX_GQA_AUTOTUNE_CONFIGS,
+    key=["D", "G", "DOT_PRECISION"],
+    prune_configs_by={"early_config_prune": _prune_box_gqa_configs},
+)
 @triton.jit
 def _box_envelope_gqa_scores_kernel(
     Q_min_ptr,
@@ -378,12 +432,10 @@ def box_envelope_block_scores_gqa_triton(
     if m_q == 0 or m_kv == 0:
         return out
 
-    block_m = 16 if (m_q <= 16 or d > 128 or (dt == torch.float32 and d >= 128)) else 32
-    block_k = 16 if (m_kv <= 16 or (dt == torch.float32 and d >= 128)) else (32 if d > 128 else 64)
     block_d = max(16, triton.next_power_of_2(d))
     dot_precision = "ieee" if dt == torch.float32 else "tf32"
 
-    grid = (triton.cdiv(m_q, block_m), triton.cdiv(m_kv, block_k), bsz * h_kv)
+    grid = lambda meta: (triton.cdiv(m_q, meta["BLOCK_M"]), triton.cdiv(m_kv, meta["BLOCK_K"]), bsz * h_kv)
     _box_envelope_gqa_scores_kernel[grid](
         q_min,
         q_max,
@@ -408,16 +460,58 @@ def box_envelope_block_scores_gqa_triton(
         out.stride(3),
         h_kv,
         G=g,
-        BLOCK_M=block_m,
-        BLOCK_K=block_k,
         BLOCK_D=block_d,
         DOT_PRECISION=dot_precision,
-        num_stages=1,
-        num_warps=4,
     )
     return out
 
 
+_BOX_SB_AUTOTUNE_CONFIGS = [
+    triton.Config({"BLOCK_K": 64}, num_stages=2, num_warps=8),
+    triton.Config({"BLOCK_K": 64}, num_stages=2, num_warps=4),
+    triton.Config({"BLOCK_K": 64}, num_stages=1, num_warps=4),
+    triton.Config({"BLOCK_K": 32}, num_stages=2, num_warps=4),
+    triton.Config({"BLOCK_K": 32}, num_stages=1, num_warps=4),
+    triton.Config({"BLOCK_K": 16}, num_stages=1, num_warps=4),
+]
+
+
+def _prune_box_sb_configs(configs, named_args, **kwargs):
+    """Prune superblock-sparse fine-block routing configs by SMEM and blocks_per_sb."""
+    all_args = {**named_args, **kwargs}
+    q_tensor = all_args["Q_min_ptr"]
+    bg = int(all_args["BLOCK_G"])
+    bd = int(all_args["BLOCK_D"])
+    bpsb = int(all_args["BLOCKS_PER_SB"])
+    props = torch.cuda.get_device_properties(q_tensor.device)
+    smem_limit = int(
+        getattr(props, "shared_memory_per_block_optin", props.shared_memory_per_block)
+    )
+    budget = int(smem_limit * 0.90)
+    elem_bytes = q_tensor.element_size()
+    max_bk = max(16, triton.next_power_of_2(bpsb))
+
+    pruned = []
+    for cfg in configs:
+        bk = int(cfg.kwargs["BLOCK_K"])
+        stages = int(cfg.num_stages)
+        if bk > max_bk:
+            continue
+        sram_bytes = elem_bytes * bd * (bg + bk * max(1, stages)) * 4
+        if sram_bytes <= budget:
+            pruned.append(cfg)
+    if not pruned:
+        return [triton.Config({"BLOCK_K": 16}, num_stages=1, num_warps=4)]
+    if _should_autotune(props):
+        return pruned
+    return pruned[:1]
+
+
+@triton.autotune(
+    configs=_BOX_SB_AUTOTUNE_CONFIGS,
+    key=["D", "G", "BLOCKS_PER_SB", "DOT_PRECISION"],
+    prune_configs_by={"early_config_prune": _prune_box_sb_configs},
+)
 @triton.jit
 def _box_envelope_sparse_sb_gqa_kernel(
     Q_min_ptr,
@@ -572,11 +666,6 @@ def box_envelope_superblock_fine_gqa_triton(
         return out
 
     block_g = max(16, triton.next_power_of_2(g))
-    block_k = (
-        16
-        if (dt == torch.float32 and d >= 128)
-        else (32 if d > 128 else min(64, max(16, triton.next_power_of_2(blocks_per_sb))))
-    )
     block_d = max(16, triton.next_power_of_2(d))
     dot_precision = "ieee" if dt == torch.float32 else "tf32"
 
@@ -611,10 +700,7 @@ def box_envelope_superblock_fine_gqa_triton(
         G=g,
         BLOCKS_PER_SB=blocks_per_sb,
         BLOCK_G=block_g,
-        BLOCK_K=block_k,
         BLOCK_D=block_d,
         DOT_PRECISION=dot_precision,
-        num_stages=1,
-        num_warps=4,
     )
     return out

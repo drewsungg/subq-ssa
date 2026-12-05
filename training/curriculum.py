@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 import torch.nn as nn
 
+from models.hf_patch import apply_yarn_to_hf_model
 from models.rope_yarn import YaRNRotaryEmbedding
 from models.ssa_attention import SSAAttention
 
@@ -76,8 +77,11 @@ class ProgressiveLengthCurriculum:
         """Update model YaRN RoPE, config max_position_embeddings, and optional k_max."""
         backbone = model.model if hasattr(model, "model") else model
         rotary = getattr(backbone, "rotary_emb", None)
-        if isinstance(rotary, YaRNRotaryEmbedding) and rotary.max_seq_len_cached != stage.seq_len:
-            rotary.update_max_position_embeddings(stage.seq_len)
+        if isinstance(rotary, YaRNRotaryEmbedding):
+            if rotary.max_seq_len_cached != stage.seq_len:
+                rotary.update_max_position_embeddings(stage.seq_len)
+        else:
+            apply_yarn_to_hf_model(model, max_context_length=stage.seq_len)
 
         if hasattr(model, "config") and hasattr(model.config, "max_position_embeddings"):
             cur_max = int(model.config.max_position_embeddings)

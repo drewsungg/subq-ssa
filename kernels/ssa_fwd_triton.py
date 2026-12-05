@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 
 import torch
 import triton
@@ -12,6 +13,21 @@ _LOG2E = 1.4426950408889634
 _LN2 = 0.6931471805599453
 
 
+def select_decode_num_splits(
+    device: torch.device,
+    bsz: int,
+    h_kv: int,
+    k_tot: int,
+) -> int:
+    """Scale Split-KV decode CTAs with GPU SM count (e.g. 16-32 on H100 vs 4-16 on Spark)."""
+    if k_tot <= 8:
+        return 1
+    sm_count = int(torch.cuda.get_device_properties(device).multi_processor_count)
+    max_useful = max(1, k_tot // 4)
+    target = max(4, sm_count // max(1, bsz * h_kv))
+    return max(1, min(32, max_useful, target))
+
+
 def select_fwd_tile_config(
     device: torch.device,
     q_dtype: torch.dtype,
@@ -19,7 +35,7 @@ def select_fwd_tile_config(
     q_block_size: int,
     head_dim: int,
 ) -> tuple[int, int, int]:
-    """Select an SRAM-safe (BLOCK_M, num_stages, num_warps) for the target GPU."""
+    """Select an SRAM-safe (BLOCK_M, num_stages, num_warps) for Ada/Hopper/Blackwell GPUs."""
     props = torch.cuda.get_device_properties(device)
     smem_limit = int(
         getattr(props, "shared_memory_per_block_optin", props.shared_memory_per_block)
@@ -29,6 +45,11 @@ def select_fwd_tile_config(
     elem_bytes = q_dtype.itemsize
 
     candidates = [
+        (128, 3, 8),
+        (128, 2, 8),
+        (64, 4, 8),
+        (64, 4, 4),
+        (64, 3, 8),
         (64, 3, 4),
         (64, 2, 4),
         (32, 2, 4),
@@ -46,6 +67,69 @@ def select_fwd_tile_config(
     return 16, 1, 2
 
 
+_PREFILL_AUTOTUNE_CONFIGS = [
+    triton.Config({"BLOCK_M": 128}, num_stages=3, num_warps=8),
+    triton.Config({"BLOCK_M": 128}, num_stages=2, num_warps=8),
+    triton.Config({"BLOCK_M": 64}, num_stages=4, num_warps=8),
+    triton.Config({"BLOCK_M": 64}, num_stages=4, num_warps=4),
+    triton.Config({"BLOCK_M": 64}, num_stages=3, num_warps=8),
+    triton.Config({"BLOCK_M": 64}, num_stages=3, num_warps=4),
+    triton.Config({"BLOCK_M": 64}, num_stages=2, num_warps=4),
+    triton.Config({"BLOCK_M": 32}, num_stages=2, num_warps=4),
+    triton.Config({"BLOCK_M": 32}, num_stages=1, num_warps=4),
+    triton.Config({"BLOCK_M": 16}, num_stages=2, num_warps=4),
+    triton.Config({"BLOCK_M": 16}, num_stages=1, num_warps=4),
+]
+
+
+def _should_autotune(props) -> bool:
+    """Default to full Triton autotuning on Hopper (sm_90); opt-in via SUBQ_SSA_AUTOTUNE=1 elsewhere."""
+    env = os.environ.get("SUBQ_SSA_AUTOTUNE")
+    if env is not None:
+        return env.strip().lower() in ("1", "true", "yes", "on")
+    return int(props.major) == 9
+
+
+def _prune_prefill_configs(configs, named_args, **kwargs):
+    """Prune prefill autotune configs by Q_BLOCK_SIZE divisibility and GPU SMEM budget."""
+    all_args = {**named_args, **kwargs}
+    q_tensor = all_args["Q_ptr"]
+    qb = int(all_args["Q_BLOCK_SIZE"])
+    bn = int(all_args["BLOCK_N"])
+    bd = int(all_args["BLOCK_D"])
+    is_fp8 = bool(all_args.get("IS_FP8", False))
+
+    props = torch.cuda.get_device_properties(q_tensor.device)
+    smem_limit = int(
+        getattr(props, "shared_memory_per_block_optin", props.shared_memory_per_block)
+    )
+    budget = int(smem_limit * (0.80 if is_fp8 else 0.85))
+    elem_bytes = q_tensor.element_size()
+
+    pruned = []
+    for cfg in configs:
+        bm = int(cfg.kwargs["BLOCK_M"])
+        stages = int(cfg.num_stages)
+        if qb >= 16 and (bm > qb or qb % bm != 0):
+            continue
+        if is_fp8 and bd > 128 and stages > 1:
+            continue
+        sram_bytes = elem_bytes * bd * (bm + 2 * stages * bn)
+        if sram_bytes <= budget:
+            pruned.append(cfg)
+
+    if not pruned:
+        return [triton.Config({"BLOCK_M": 16}, num_stages=1, num_warps=2)]
+    if _should_autotune(props):
+        return pruned
+    return pruned[:1]
+
+
+@triton.autotune(
+    configs=_PREFILL_AUTOTUNE_CONFIGS,
+    key=["D", "BLOCK_N", "Q_BLOCK_SIZE", "DOT_PRECISION"],
+    prune_configs_by={"early_config_prune": _prune_prefill_configs},
+)
 @triton.jit
 def _ssa_prefill_fwd_kernel(
     Q_ptr,
@@ -367,13 +451,10 @@ def _ssa_prefill_fwd_triton(
     out = torch.empty_like(q)
     lse = torch.empty((bsz, h_q, n_q), device=q.device, dtype=torch.float32)
 
-    block_m, num_stages, num_warps = select_fwd_tile_config(
-        q.device, q.dtype, block_size, q_block_size, d
-    )
     block_d = max(16, triton.next_power_of_2(d))
     dot_precision = "ieee" if q.dtype == torch.float32 else "tf32"
 
-    grid = (triton.cdiv(n_q, block_m), bsz * h_q)
+    grid = lambda meta: (triton.cdiv(n_q, meta["BLOCK_M"]), bsz * h_q)
     _ssa_prefill_fwd_kernel[grid](
         q,
         k,
@@ -416,13 +497,10 @@ def _ssa_prefill_fwd_triton(
         h_q,
         g,
         Q_BLOCK_SIZE=q_block_size,
-        BLOCK_M=block_m,
         BLOCK_N=block_size,
         BLOCK_D=block_d,
         CAUSAL=causal,
         DOT_PRECISION=dot_precision,
-        num_stages=num_stages,
-        num_warps=num_warps,
     )
     return out, lse
 
@@ -443,7 +521,11 @@ def _ssa_decode_fwd_triton(
     g = h_q // h_kv
     k_tot = block_indices.shape[-1]
 
-    num_splits = (1 if k_tot <= 8 else 4) if decode_num_splits is None else decode_num_splits
+    num_splits = (
+        select_decode_num_splits(q.device, bsz, h_kv, k_tot)
+        if decode_num_splits is None
+        else decode_num_splits
+    )
     idx_1 = block_indices[:, :, 0, :].contiguous()          # [B, H_kv, K_tot]
     n_valid = (idx_1 >= 0).sum(dim=-1).to(torch.int32).contiguous()  # [B, H_kv]
 
