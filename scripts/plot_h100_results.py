@@ -98,48 +98,58 @@ def _group(
 def plot_h100_scaling(tier1: list[dict[str, Any]], tier2: list[dict[str, Any]], out_path: Path) -> None:
     fig, axes = plt.subplots(2, 2, figsize=(12.5, 8.2), constrained_layout=True)
 
-    # ---- Panel 1: 7B Prefill Latency ----
+    # ---- Panel 1: 7B Prefill Latency (True Linear Token X-Axis: O(N^2) vs O(N)) ----
     ax = axes[0, 0]
     ctxs_7b = [32768, 131072, 262144, 524288, 1048576]
-    x_7b = np.arange(len(ctxs_7b))
-    _style_axes(ax, x_7b, [CTX_LABELS[c] for c in ctxs_7b])
+    x_lin_7b = np.array([c / 1024.0 for c in ctxs_7b])  # 32, 128, 256, 512, 1024 (in K tokens)
+    _style_axes(ax, np.array([0.0, 256.0, 512.0, 1024.0]), ["0", "262K", "524K", "1M"])
 
     d_pre = [mean(r["prefill_s"] for r in _group(tier1, c, "dense_fa2") if r["status"] == "ok") for c in ctxs_7b]
     s_pre = [mean(r["prefill_s"] for r in _group(tier1, c, "ssa_int8") if r["status"] == "ok") for c in ctxs_7b]
 
-    ax.plot(x_7b, d_pre, color=DENSE, marker="o", linewidth=2.2, markersize=6.5, label="Dense FlashAttention-2")
-    ax.plot(x_7b, s_pre, color=SSA, marker="o", linewidth=2.5, markersize=7.0, label="subq-ssa (INT8)")
+    # Subtle O(N^2) quadratic guide curve behind Dense FA2
+    x_smooth = np.linspace(32.0, 1024.0, 200)
+    quad_coef = np.polyfit(x_lin_7b, d_pre, 2)
+    ax.plot(x_smooth, np.polyval(quad_coef, x_smooth), color=DENSE, linestyle="--", linewidth=1.2, alpha=0.45, zorder=1)
 
-    for i in (1, 2, 3, 4):
+    ax.plot(x_lin_7b, d_pre, color=DENSE, marker="o", linewidth=2.2, markersize=6.0, label="Dense FlashAttention-2  $O(N^2)$", zorder=3)
+    ax.plot(x_lin_7b, s_pre, color=SSA, marker="o", linewidth=2.5, markersize=6.5, label="subq-ssa (INT8)  $O(N)$", zorder=4)
+
+    # Inline Big-O labels along the curves
+    ax.text(775, 435, "$O(N^2)$", ha="right", va="bottom", fontsize=10.5, fontweight="bold", color=MUTED)
+    ax.text(775, 62, "$O(N)$", ha="right", va="bottom", fontsize=10.5, fontweight="bold", color=SSA)
+
+    # Vertical dotted connectors & speedup callouts at 262K, 524K, 1M
+    for i in (2, 3, 4):
+        xi = x_lin_7b[i]
         ratio = d_pre[i] / s_pre[i]
-        ax.plot([i, i], [s_pre[i] + 12, d_pre[i] - 12], color=CONNECTOR, linestyle=":", linewidth=1.1, zorder=2)
-        if i == 1:
-            ax.text(i, d_pre[i] + 18, f"{ratio:.1f}x", ha="center", va="bottom", fontsize=9, fontweight="bold", color=SSA)
-        elif i == 2:
-            ax.text(i, d_pre[i] + 18, f"{ratio:.1f}x", ha="center", va="bottom", fontsize=9.5, fontweight="bold", color=SSA)
+        ax.plot([xi, xi], [s_pre[i] + 12, d_pre[i] - 12], color=CONNECTOR, linestyle=":", linewidth=1.1, zorder=2)
+        if i == 2:
+            ax.text(xi, d_pre[i] + 18, f"{ratio:.1f}x", ha="center", va="bottom", fontsize=9.2, fontweight="bold", color=SSA)
         elif i == 3:
-            ax.text(i - 0.08, (d_pre[i] + s_pre[i]) * 0.55, f"{ratio:.1f}x", ha="right", va="center", fontsize=10, fontweight="bold", color=SSA)
+            ax.text(xi - 18, (d_pre[i] + s_pre[i]) * 0.56, f"{ratio:.1f}x", ha="right", va="center", fontsize=10, fontweight="bold", color=SSA)
         else:
-            ax.text(i - 0.1, (d_pre[i] + s_pre[i]) * 0.52, f"{ratio:.1f}x", ha="right", va="center", fontsize=11, fontweight="bold", color=SSA)
-            ax.text(i, d_pre[i] + 18, f"{d_pre[i]:.1f}s", ha="center", va="bottom", fontsize=8.8, color=MUTED, fontfamily="monospace")
-            ax.text(i, s_pre[i] - 24, f"{s_pre[i]:.1f}s", ha="center", va="top", fontsize=9, fontweight="bold", color=SSA, fontfamily="monospace")
+            ax.text(xi - 22, (d_pre[i] + s_pre[i]) * 0.52, f"{ratio:.1f}x", ha="right", va="center", fontsize=11, fontweight="bold", color=SSA)
+            ax.text(xi, d_pre[i] + 18, f"{d_pre[i]:.1f}s", ha="center", va="bottom", fontsize=8.8, color=MUTED, fontfamily="monospace")
+            ax.text(xi, s_pre[i] - 22, f"{s_pre[i]:.1f}s", ha="center", va="top", fontsize=9, fontweight="bold", color=SSA, fontfamily="monospace")
 
     ax.set_title("7B Prefill Latency", loc="left", pad=10)
     ax.set_ylabel("Seconds (lower is better)")
-    ax.set_xlim(-0.25, 4.32)
+    ax.set_xlim(-40, 1110)
     ax.set_ylim(-45, 720)
     ax.legend(loc="upper left", frameon=False)
 
     # ---- Panel 2: 7B Peak VRAM ----
     ax = axes[0, 1]
+    x_7b = np.arange(len(ctxs_7b))
     _style_axes(ax, x_7b, [CTX_LABELS[c] for c in ctxs_7b])
     w = 0.34
 
     d_vram = [max(r["total_peak_alloc_gib"] for r in _group(tier1, c, "dense_fa2") if r["status"] == "ok") for c in ctxs_7b]
     s_vram = [max(r["total_peak_alloc_gib"] for r in _group(tier1, c, "ssa_int8") if r["status"] == "ok") for c in ctxs_7b]
 
-    ax.bar(x_7b - w / 2, d_vram, width=w, color=DENSE, label="Dense FlashAttention-2")
-    ax.bar(x_7b + w / 2, s_vram, width=w, color=SSA, label="subq-ssa (INT8)")
+    ax.bar(x_7b - w / 2, d_vram, width=w, color=DENSE, label="Dense FA2 · BF16 KV")
+    ax.bar(x_7b + w / 2, s_vram, width=w, color=SSA, label="subq-ssa · INT8 KV")
     ax.axhline(80.0, color=OOM, linestyle="--", linewidth=1.1, alpha=0.75)
     ax.text(2.15, 81.5, "80 GiB H100", ha="center", va="bottom", fontsize=8.5, color=OOM)
 
@@ -153,49 +163,57 @@ def plot_h100_scaling(tier1: list[dict[str, Any]], tier2: list[dict[str, Any]], 
     ax.set_ylim(0, 92)
     ax.legend(loc="upper left", frameon=False)
 
-    # ---- Panel 3: 14B Prefill Latency ----
+    # ---- Panel 3: 14B Prefill Latency (True Linear Token X-Axis: O(N^2) OOM Wall vs O(N)) ----
     ax = axes[1, 0]
     ctxs_14b = [262144, 524288, 1048576]
-    x_14b = np.arange(len(ctxs_14b))
-    _style_axes(ax, x_14b, [CTX_LABELS[c] for c in ctxs_14b])
+    x_lin_14b = np.array([c / 1024.0 for c in ctxs_14b])  # 256, 512, 1024
+    _style_axes(ax, np.array([0.0, 256.0, 512.0, 1024.0]), ["0", "262K", "524K", "1M"])
 
     d14_262 = mean(r["prefill_s"] for r in _group(tier2, 262144, "dense_fa2") if r["status"] == "ok")
     s14_pre = [mean(r["prefill_s"] for r in _group(tier2, c, "ssa_int8") if r["status"] == "ok") for c in ctxs_14b]
 
-    ax.plot([0], [d14_262], color=DENSE, marker="o", markersize=7.5, linewidth=0, label="Dense FlashAttention-2")
-    ax.plot(x_14b, s14_pre, color=SSA, marker="o", linewidth=2.5, markersize=7.0, label="subq-ssa (INT8)")
-    ax.scatter([1, 2], [450, 450], marker="x", s=85, linewidths=2.2, color=OOM, zorder=5)
-    for i in (1, 2):
-        ax.text(i, 466, "OOM", ha="center", va="bottom", fontsize=9.5, fontweight="bold", color=OOM)
+    # Projected O(N^2) curve from 262K -> 524K OOM wall
+    x_proj = np.linspace(256.0, 512.0, 80)
+    y_proj = d14_262 * (x_proj / 256.0) ** 2
+    ax.plot(x_proj, y_proj, color=DENSE, linestyle="--", linewidth=1.3, alpha=0.65, zorder=2)
+    ax.text(405, 305, "$O(N^2)$", ha="right", va="bottom", fontsize=10, fontweight="bold", color=MUTED)
 
-    ax.plot([0, 0], [s14_pre[0] + 14, d14_262 - 14], color=CONNECTOR, linestyle=":", linewidth=1.1)
-    ax.text(0.08, (d14_262 + s14_pre[0]) * 0.52, f"{d14_262 / s14_pre[0]:.1f}x", ha="left", va="center", fontsize=10, fontweight="bold", color=SSA)
-    ax.text(0, d14_262 + 14, f"{d14_262:.1f}s", ha="center", va="bottom", fontsize=8.8, color=MUTED, fontfamily="monospace")
-    ax.text(0, s14_pre[0] - 18, f"{s14_pre[0]:.1f}s", ha="center", va="top", fontsize=8.8, fontweight="bold", color=SSA, fontfamily="monospace")
-    ax.text(1, s14_pre[1] - 22, f"{s14_pre[1]:.1f}s · offload", ha="center", va="top", fontsize=8.8, fontweight="bold", color=SSA, fontfamily="monospace")
-    ax.text(1.91, s14_pre[2] + 4, f"{s14_pre[2]:.1f}s · offload", ha="right", va="center", fontsize=8.8, fontweight="bold", color=SSA, fontfamily="monospace")
+    ax.plot([256.0], [d14_262], color=DENSE, marker="o", markersize=7.0, linewidth=0, label="Dense FlashAttention-2  $O(N^2)$", zorder=3)
+    ax.plot(x_lin_14b, s14_pre, color=SSA, marker="o", linewidth=2.5, markersize=6.5, label="subq-ssa (INT8)  $O(N)$", zorder=4)
+    ax.scatter([512.0, 1024.0], [447.0, 447.0], marker="x", s=85, linewidths=2.2, color=OOM, zorder=5)
+    for xi in (512.0, 1024.0):
+        ax.text(xi, 464.0, "OOM", ha="center", va="bottom", fontsize=9.5, fontweight="bold", color=OOM)
+
+    ax.plot([256.0, 256.0], [s14_pre[0] + 14, d14_262 - 14], color=CONNECTOR, linestyle=":", linewidth=1.1)
+    ax.text(274.0, (d14_262 + s14_pre[0]) * 0.52, f"{d14_262 / s14_pre[0]:.1f}x", ha="left", va="center", fontsize=10, fontweight="bold", color=SSA)
+    ax.text(256.0, d14_262 + 14, f"{d14_262:.1f}s", ha="center", va="bottom", fontsize=8.8, color=MUTED, fontfamily="monospace")
+    ax.text(256.0, s14_pre[0] - 18, f"{s14_pre[0]:.1f}s", ha="center", va="top", fontsize=8.8, fontweight="bold", color=SSA, fontfamily="monospace")
+    ax.text(528.0, s14_pre[1] - 18, f"{s14_pre[1]:.1f}s · offload", ha="left", va="top", fontsize=8.8, fontweight="bold", color=SSA, fontfamily="monospace")
+    ax.text(985.0, s14_pre[2] + 4, f"{s14_pre[2]:.1f}s · offload", ha="right", va="center", fontsize=8.8, fontweight="bold", color=SSA, fontfamily="monospace")
+    ax.text(775.0, 290.0, "$O(N)$", ha="right", va="bottom", fontsize=10.5, fontweight="bold", color=SSA)
 
     ax.set_title("14B Prefill Latency", loc="left", pad=10)
     ax.set_ylabel("Seconds (lower is better)")
-    ax.set_xlim(-0.32, 2.38)
+    ax.set_xlim(-40, 1110)
     ax.set_ylim(-40, 540)
     ax.legend(loc="upper left", frameon=False)
 
     # ---- Panel 4: 14B Peak VRAM ----
     ax = axes[1, 1]
+    x_14b = np.arange(len(ctxs_14b))
     _style_axes(ax, x_14b, [CTX_LABELS[c] for c in ctxs_14b])
 
     d14_vram_262 = max(r["total_peak_alloc_gib"] for r in _group(tier2, 262144, "dense_fa2") if r["status"] == "ok")
     s14_vram = [max(r["total_peak_alloc_gib"] for r in _group(tier2, c, "ssa_int8") if r["status"] == "ok") for c in ctxs_14b]
 
-    ax.bar([0 - w / 2], [d14_vram_262], width=w, color=DENSE, label="Dense FlashAttention-2")
+    ax.bar([0 - w / 2], [d14_vram_262], width=w, color=DENSE, label="Dense FA2 · $O(N)$ HBM")
     ax.text(0 - w / 2, d14_vram_262 - 3.0, f"{d14_vram_262:.1f}", ha="center", va="top", fontsize=8.8, fontweight="bold", color="white", fontfamily="monospace")
 
     for i in (1, 2):
         ax.bar([i - w / 2], [80.0], width=w, facecolor="none", edgecolor=OOM, linestyle="--", linewidth=1.3)
         ax.text(i - w / 2, 40.0, "OOM", ha="center", va="center", fontsize=9.5, fontweight="bold", color=OOM)
 
-    ax.bar(x_14b + w / 2, s14_vram, width=w, color=SSA, label="subq-ssa (INT8)")
+    ax.bar(x_14b + w / 2, s14_vram, width=w, color=SSA, label="subq-ssa · $O(1)$ hot + $O(N/B)$ idx")
     for i, v in enumerate(s14_vram):
         ax.text(i + w / 2, v + 1.5, f"{v:.1f}", ha="center", va="bottom", fontsize=9, fontweight="bold", color=SSA, fontfamily="monospace")
     ax.plot([0 + w / 2, 0 + w / 2], [s14_vram[0] + 6.5, 82.0], color=CONNECTOR, linestyle=":", linewidth=1.1)
