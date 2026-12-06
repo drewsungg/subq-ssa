@@ -385,8 +385,11 @@ class SSAKVCache:
     def num_blocks(self, layer_idx: int) -> int:
         return math.ceil(self._seq_lens[layer_idx] / self.block_size)
 
-    def _alloc_cpu_tensor(self, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
-        if self.pin_cpu_memory:
+    def _alloc_cpu_tensor(
+        self, shape: tuple[int, ...], dtype: torch.dtype, *, pinned: bool | None = None
+    ) -> torch.Tensor:
+        use_pin = self.pin_cpu_memory if pinned is None else (pinned and self.pin_cpu_memory)
+        if use_pin:
             try:
                 return torch.empty(shape, dtype=dtype, device="cpu", pin_memory=True)
             except RuntimeError:
@@ -400,21 +403,18 @@ class SSAKVCache:
             self.copy_stream.synchronize()
         max_total_slots = max(1, self.num_ret_heads * self.batch_size * self.max_blks)
         if self._cpu_capacity == 0:
-            init_per_head = max(64, (self.max_blks - self.c_ret) + min(self.c_ret, 512))
-            new_cap = min(
-                max_total_slots,
-                max(needed, self.num_ret_heads * self.batch_size * init_per_head),
-            )
+            # Allocate demand-paged anonymous mmap once upfront to avoid resize doubling
+            new_cap = max(needed, max_total_slots)
         else:
-            new_cap = min(max_total_slots, max(needed + 64, int(self._cpu_capacity * 1.25)))
+            new_cap = max(needed + 64, int(self._cpu_capacity * 1.25))
         pool_dtype = (
             torch.float8_e4m3fn
             if self.is_fp8
             else (torch.int8 if self.is_int8 else torch.bfloat16)
         )
 
-        new_k = self._alloc_cpu_tensor((new_cap, self.block_size, self.head_dim), pool_dtype)
-        new_v = self._alloc_cpu_tensor((new_cap, self.block_size, self.head_dim), pool_dtype)
+        new_k = self._alloc_cpu_tensor((new_cap, self.block_size, self.head_dim), pool_dtype, pinned=False)
+        new_v = self._alloc_cpu_tensor((new_cap, self.block_size, self.head_dim), pool_dtype, pinned=False)
         if self.cpu_k_pool is not None and self._cpu_used > 0:
             new_k[: self._cpu_used].copy_(self.cpu_k_pool[: self._cpu_used])
             new_v[: self._cpu_used].copy_(self.cpu_v_pool[: self._cpu_used])  # type: ignore[index]
@@ -423,8 +423,8 @@ class SSAKVCache:
 
         if self.is_quantized:
             scale_dt = torch.float32 if self.is_int8 else torch.bfloat16
-            new_ks = self._alloc_cpu_tensor((new_cap, self.head_dim), scale_dt)
-            new_vs = self._alloc_cpu_tensor((new_cap, self.block_size), scale_dt)
+            new_ks = self._alloc_cpu_tensor((new_cap, self.head_dim), scale_dt, pinned=False)
+            new_vs = self._alloc_cpu_tensor((new_cap, self.block_size), scale_dt, pinned=False)
             if self.cpu_k_scales is not None and self._cpu_used > 0:
                 new_ks[: self._cpu_used].copy_(self.cpu_k_scales[: self._cpu_used])
                 new_vs[: self._cpu_used].copy_(self.cpu_v_scales[: self._cpu_used])  # type: ignore[index]
@@ -432,8 +432,8 @@ class SSAKVCache:
             self.cpu_v_scales = new_vs
 
         if self.is_int8:
-            new_kz = self._alloc_cpu_tensor((new_cap, self.head_dim), torch.float32)
-            new_vz = self._alloc_cpu_tensor((new_cap, self.block_size), torch.float32)
+            new_kz = self._alloc_cpu_tensor((new_cap, self.head_dim), torch.float32, pinned=False)
+            new_vz = self._alloc_cpu_tensor((new_cap, self.block_size), torch.float32, pinned=False)
             if self.cpu_k_zeros is not None and self._cpu_used > 0:
                 new_kz[: self._cpu_used].copy_(self.cpu_k_zeros[: self._cpu_used])
                 new_vz[: self._cpu_used].copy_(self.cpu_v_zeros[: self._cpu_used])  # type: ignore[index]
@@ -670,7 +670,8 @@ class SSAKVCache:
                     kz_g = self.k_zeros[off_slots_gpu] if self.is_int8 and self.k_zeros is not None else None
                     vz_g = self.v_zeros[off_slots_gpu] if self.is_int8 and self.v_zeros is not None else None
 
-                    if self.copy_stream is not None:
+                    nb_d2h = self.cpu_k_pool.is_pinned()
+                    if self.copy_stream is not None and nb_d2h:
                         self.copy_stream.wait_stream(torch.cuda.current_stream(self.device))
                         with torch.cuda.stream(self.copy_stream):
                             k_g.record_stream(self.copy_stream)
@@ -1506,7 +1507,7 @@ class SSAKVCache:
                             torch.index_select(self.cpu_k_pool, 0, rel_cpu_slots, out=k_stage)
                             torch.index_select(self.cpu_v_pool, 0, rel_cpu_slots, out=v_stage)
 
-                            nb = self.pin_cpu_memory
+                            nb = k_stage.is_pinned()
                             self.k_pool[gpu_slots_t] = k_stage.to(self.device, non_blocking=nb)
                             self.v_pool[gpu_slots_t] = v_stage.to(self.device, non_blocking=nb)
 
