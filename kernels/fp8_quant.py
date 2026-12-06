@@ -89,6 +89,52 @@ def dequantize_tensor_per_block_fp8(
     return (x_fp8.float() * scale.float().unsqueeze(-1)).to(out_dtype)
 
 
+def quantize_k_block_int8_ref(
+    k_blks: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Asymmetric per-channel INT8 quantization for key blocks [..., B, D]."""
+    k_f = k_blks.float()
+    k_lo = k_f.amin(dim=-2)
+    k_hi = k_f.amax(dim=-2)
+    k_zero = 0.5 * (k_lo + k_hi)
+    k_scale = ((k_hi - k_lo) / 254.0).clamp_min(1e-8)
+    k_i8 = ((k_f - k_zero.unsqueeze(-2)) / k_scale.unsqueeze(-2)).round().clamp(-127.0, 127.0).to(torch.int8)
+    return k_i8, k_scale, k_zero
+
+
+def quantize_v_block_int8_ref(
+    v_blks: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Asymmetric per-token INT8 quantization for value blocks [..., B, D]."""
+    v_f = v_blks.float()
+    v_lo = v_f.amin(dim=-1)
+    v_hi = v_f.amax(dim=-1)
+    v_zero = 0.5 * (v_lo + v_hi)
+    v_scale = ((v_hi - v_lo) / 254.0).clamp_min(1e-8)
+    v_i8 = ((v_f - v_zero.unsqueeze(-1)) / v_scale.unsqueeze(-1)).round().clamp(-127.0, 127.0).to(torch.int8)
+    return v_i8, v_scale, v_zero
+
+
+def dequantize_k_block_int8_ref(
+    k_i8: torch.Tensor,
+    k_scale: torch.Tensor,
+    k_zero: torch.Tensor,
+    out_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """Dequantize asymmetric per-channel INT8 key blocks [..., B, D]."""
+    return (k_zero.float().unsqueeze(-2) + k_i8.float() * k_scale.float().unsqueeze(-2)).to(out_dtype)
+
+
+def dequantize_v_block_int8_ref(
+    v_i8: torch.Tensor,
+    v_scale: torch.Tensor,
+    v_zero: torch.Tensor,
+    out_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """Dequantize asymmetric per-token INT8 value blocks [..., B, D]."""
+    return (v_zero.float().unsqueeze(-1) + v_i8.float() * v_scale.float().unsqueeze(-1)).to(out_dtype)
+
+
 @triton.jit
 def _quantize_kv_blocks_kernel(
     K_ptr,
@@ -214,6 +260,154 @@ def quantize_kv_blocks_triton(
     return k_fp8, k_scale, v_fp8, v_scale
 
 
+@triton.jit
+def _quantize_kv_blocks_int8_kernel(
+    K_ptr,
+    V_ptr,
+    K_i8_ptr,
+    K_scale_ptr,
+    K_zero_ptr,
+    V_i8_ptr,
+    V_scale_ptr,
+    V_zero_ptr,
+    D,
+    stride_kb,
+    stride_kn,
+    stride_kd,
+    stride_vb,
+    stride_vn,
+    stride_vd,
+    stride_kfb,
+    stride_kfn,
+    stride_kfd,
+    stride_ksb,
+    stride_ksd,
+    stride_kzb,
+    stride_kzd,
+    stride_vfb,
+    stride_vfn,
+    stride_vfd,
+    stride_vsb,
+    stride_vsn,
+    stride_vzb,
+    stride_vzn,
+    BLOCK_N: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """Fused asymmetric INT8 quantization: per-channel K (scale, zero), per-token V (scale, zero)."""
+    blk_id = tl.program_id(0).to(tl.int64)
+    offs_n = tl.arange(0, BLOCK_N)
+    offs_d = tl.arange(0, BLOCK_D)
+    offs_n_i64 = offs_n.to(tl.int64)
+    offs_d_i64 = offs_d.to(tl.int64)
+    mask_d = offs_d < D
+    mask_nd = mask_d[None, :]
+
+    k_f32 = tl.load(
+        K_ptr + blk_id * stride_kb + offs_n_i64[:, None] * stride_kn + offs_d_i64[None, :] * stride_kd,
+        mask=mask_nd,
+        other=0.0,
+    ).to(tl.float32)
+    v_f32 = tl.load(
+        V_ptr + blk_id * stride_vb + offs_n_i64[:, None] * stride_vn + offs_d_i64[None, :] * stride_vd,
+        mask=mask_nd,
+        other=0.0,
+    ).to(tl.float32)
+
+    k_lo = tl.min(k_f32, axis=0)
+    k_hi = tl.max(k_f32, axis=0)
+    k_zero = 0.5 * (k_lo + k_hi)
+    k_scale = tl.maximum((k_hi - k_lo) / 254.0, 1e-8)
+
+    v_f32_min = tl.where(mask_nd, v_f32, float("inf"))
+    v_f32_max = tl.where(mask_nd, v_f32, float("-inf"))
+    v_lo = tl.min(v_f32_min, axis=1)
+    v_hi = tl.max(v_f32_max, axis=1)
+    v_zero = 0.5 * (v_lo + v_hi)
+    v_scale = tl.maximum((v_hi - v_lo) / 254.0, 1e-8)
+
+    k_q = tl.clamp(
+        tl.math.floor((k_f32 - k_zero[None, :]) / k_scale[None, :] + 0.5),
+        -127.0,
+        127.0,
+    ).to(tl.int8)
+    v_q = tl.clamp(
+        tl.math.floor((v_f32 - v_zero[:, None]) / v_scale[:, None] + 0.5),
+        -127.0,
+        127.0,
+    ).to(tl.int8)
+
+    tl.store(K_scale_ptr + blk_id * stride_ksb + offs_d_i64 * stride_ksd, k_scale, mask=mask_d)
+    tl.store(K_zero_ptr + blk_id * stride_kzb + offs_d_i64 * stride_kzd, k_zero, mask=mask_d)
+    tl.store(V_scale_ptr + blk_id * stride_vsb + offs_n_i64 * stride_vsn, v_scale)
+    tl.store(V_zero_ptr + blk_id * stride_vzb + offs_n_i64 * stride_vzn, v_zero)
+    tl.store(
+        K_i8_ptr + blk_id * stride_kfb + offs_n_i64[:, None] * stride_kfn + offs_d_i64[None, :] * stride_kfd,
+        k_q,
+        mask=mask_nd,
+    )
+    tl.store(
+        V_i8_ptr + blk_id * stride_vfb + offs_n_i64[:, None] * stride_vfn + offs_d_i64[None, :] * stride_vfd,
+        v_q,
+        mask=mask_nd,
+    )
+
+
+def quantize_kv_blocks_int8_triton(
+    k_blks: torch.Tensor,
+    v_blks: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fused Triton asymmetric INT8 quantization for [num_blocks, block_size, D] blocks."""
+    if not (k_blks.is_cuda and v_blks.is_cuda):
+        raise ValueError("quantize_kv_blocks_int8_triton requires CUDA tensors.")
+    num_blocks, block_size, d = k_blks.shape
+    k_i8 = torch.empty((num_blocks, block_size, d), device=k_blks.device, dtype=torch.int8)
+    v_i8 = torch.empty((num_blocks, block_size, d), device=v_blks.device, dtype=torch.int8)
+    k_scale = torch.empty((num_blocks, d), device=k_blks.device, dtype=torch.float32)
+    k_zero = torch.empty((num_blocks, d), device=k_blks.device, dtype=torch.float32)
+    v_scale = torch.empty((num_blocks, block_size), device=v_blks.device, dtype=torch.float32)
+    v_zero = torch.empty((num_blocks, block_size), device=v_blks.device, dtype=torch.float32)
+
+    if num_blocks == 0:
+        return k_i8, k_scale, k_zero, v_i8, v_scale, v_zero
+
+    block_d = max(16, triton.next_power_of_2(d))
+    _quantize_kv_blocks_int8_kernel[(num_blocks,)](
+        k_blks,
+        v_blks,
+        k_i8,
+        k_scale,
+        k_zero,
+        v_i8,
+        v_scale,
+        v_zero,
+        d,
+        k_blks.stride(0),
+        k_blks.stride(1),
+        k_blks.stride(2),
+        v_blks.stride(0),
+        v_blks.stride(1),
+        v_blks.stride(2),
+        k_i8.stride(0),
+        k_i8.stride(1),
+        k_i8.stride(2),
+        k_scale.stride(0),
+        k_scale.stride(1),
+        k_zero.stride(0),
+        k_zero.stride(1),
+        v_i8.stride(0),
+        v_i8.stride(1),
+        v_i8.stride(2),
+        v_scale.stride(0),
+        v_scale.stride(1),
+        v_zero.stride(0),
+        v_zero.stride(1),
+        BLOCK_N=block_size,
+        BLOCK_D=block_d,
+    )
+    return k_i8, k_scale, k_zero, v_i8, v_scale, v_zero
+
+
 def ssa_paged_attention_ref(
     q: torch.Tensor,
     k_pool: torch.Tensor,
@@ -224,19 +418,22 @@ def ssa_paged_attention_ref(
     block_size: int,
     k_scales: torch.Tensor | None = None,
     v_scales: torch.Tensor | None = None,
+    k_zeros: torch.Tensor | None = None,
+    v_zeros: torch.Tensor | None = None,
     sm_scale: float | None = None,
     causal: bool = True,
     q_offset: int = 0,
     q_block_size: int | None = None,
     return_lse: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    """Pure PyTorch reference for paged FP8/BF16 block-sparse GQA attention."""
+    """Pure PyTorch reference for paged FP8/INT8/BF16 block-sparse GQA attention."""
     bsz, n_q, h_q, d = q.shape
     h_kv = slot_indices.shape[1]
     g = h_q // h_kv
     qb = (1 if n_q == 1 else block_size) if q_block_size is None else q_block_size
     scale = (1.0 / math.sqrt(d)) if sm_scale is None else float(sm_scale)
     is_fp8 = k_pool.dtype == torch.float8_e4m3fn
+    is_int8 = k_pool.dtype == torch.int8
 
     out = torch.zeros_like(q)
     lse = torch.full((bsz, h_q, n_q), float("-inf"), device=q.device, dtype=torch.float32)
@@ -260,6 +457,15 @@ def ssa_paged_attention_ref(
                     assert k_scales is not None and v_scales is not None
                     k_sel = dequantize_k_block_ref(k_sel, k_scales[act_slots], out_dtype=torch.float32)
                     v_sel = dequantize_v_block_ref(v_sel, v_scales[act_slots], out_dtype=torch.float32)
+                elif is_int8:
+                    assert k_scales is not None and v_scales is not None
+                    assert k_zeros is not None and v_zeros is not None
+                    k_sel = dequantize_k_block_int8_ref(
+                        k_sel, k_scales[act_slots], k_zeros[act_slots], out_dtype=torch.float32
+                    )
+                    v_sel = dequantize_v_block_int8_ref(
+                        v_sel, v_scales[act_slots], v_zeros[act_slots], out_dtype=torch.float32
+                    )
                 else:
                     k_sel = k_sel.float()
                     v_sel = v_sel.float()
@@ -291,7 +497,7 @@ def ssa_paged_attention_ref(
 
 @triton.autotune(
     configs=_PREFILL_AUTOTUNE_CONFIGS,
-    key=["D", "BLOCK_N", "Q_BLOCK_SIZE", "IS_FP8", "DOT_PRECISION"],
+    key=["D", "BLOCK_N", "Q_BLOCK_SIZE", "QUANT_MODE", "DOT_PRECISION"],
     prune_configs_by={"early_config_prune": _prune_prefill_configs},
 )
 @triton.jit
@@ -301,6 +507,8 @@ def _ssa_paged_prefill_fwd_kernel(
     VPool_ptr,
     KScales_ptr,
     VScales_ptr,
+    KZeros_ptr,
+    VZeros_ptr,
     SlotIdx_ptr,
     LogicalIdx_ptr,
     NSteps_ptr,
@@ -325,6 +533,10 @@ def _ssa_paged_prefill_fwd_kernel(
     stride_ks1,
     stride_vs0,
     stride_vs1,
+    stride_kz0,
+    stride_kz1,
+    stride_vz0,
+    stride_vz1,
     stride_sb,
     stride_sh,
     stride_sm,
@@ -350,10 +562,10 @@ def _ssa_paged_prefill_fwd_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_D: tl.constexpr,
     CAUSAL: tl.constexpr,
-    IS_FP8: tl.constexpr,
+    QUANT_MODE: tl.constexpr,
     DOT_PRECISION: tl.constexpr,
 ):
-    """Paged-pool sparse FlashAttention-2 prefill kernel with optional in-register FP8 dequant."""
+    """Paged-pool sparse FlashAttention-2 prefill kernel with optional in-register FP8/INT8 dequant."""
     pid_m = tl.program_id(0)
     pid_bh = tl.program_id(1)
     b_idx = pid_bh // H_q
@@ -392,6 +604,8 @@ def _ssa_paged_prefill_fwd_kernel(
     offs_n_local = tl.arange(0, BLOCK_N)
     offs_n_local_i64 = offs_n_local.to(tl.int64)
     q_pos = q_offset + offs_m
+    if QUANT_MODE != 0:
+        q_tile_f32 = q_tile.to(tl.float32)
 
     for step in range(0, n_steps):
         step_i64 = step.to(tl.int64)
@@ -413,7 +627,7 @@ def _ssa_paged_prefill_fwd_kernel(
                 other=0.0,
             )
 
-            if IS_FP8:
+            if QUANT_MODE == 1:
                 k_s = tl.load(
                     KScales_ptr + slot_i64 * stride_ks0 + offs_d_i64 * stride_ks1,
                     mask=mask_d,
@@ -422,13 +636,37 @@ def _ssa_paged_prefill_fwd_kernel(
                 v_s = tl.load(
                     VScales_ptr + slot_i64 * stride_vs0 + offs_n_local_i64 * stride_vs1
                 ).to(tl.float32)
-                k_tile = (k_raw.to(tl.float32) * k_s[None, :]).to(Q_ptr.dtype.element_ty)
+                k_tile_f32 = k_raw.to(tl.float32) * k_s[None, :]
                 v_tile = (v_raw.to(tl.float32) * v_s[:, None]).to(Q_ptr.dtype.element_ty)
+                qk = tl.dot(q_tile_f32, tl.trans(k_tile_f32), input_precision=DOT_PRECISION) * sm_scale_log2
+            elif QUANT_MODE == 2:
+                k_s = tl.load(
+                    KScales_ptr + slot_i64 * stride_ks0 + offs_d_i64 * stride_ks1,
+                    mask=mask_d,
+                    other=1.0,
+                ).to(tl.float32)
+                k_z = tl.load(
+                    KZeros_ptr + slot_i64 * stride_kz0 + offs_d_i64 * stride_kz1,
+                    mask=mask_d,
+                    other=0.0,
+                ).to(tl.float32)
+                v_s = tl.load(
+                    VScales_ptr + slot_i64 * stride_vs0 + offs_n_local_i64 * stride_vs1
+                ).to(tl.float32)
+                v_z = tl.load(
+                    VZeros_ptr + slot_i64 * stride_vz0 + offs_n_local_i64 * stride_vz1
+                ).to(tl.float32)
+                qk_bias = tl.sum(q_tile_f32 * k_z[None, :], axis=1)
+                qk_res = tl.dot(
+                    q_tile_f32 * k_s[None, :],
+                    tl.trans(k_raw.to(tl.float32)),
+                    input_precision=DOT_PRECISION,
+                )
+                qk = (qk_res + qk_bias[:, None]) * sm_scale_log2
+                v_tile = (v_raw.to(tl.float32) * v_s[:, None] + v_z[:, None]).to(Q_ptr.dtype.element_ty)
             else:
-                k_tile = k_raw
+                qk = tl.dot(q_tile, tl.trans(k_raw), input_precision=DOT_PRECISION) * sm_scale_log2
                 v_tile = v_raw
-
-            qk = tl.dot(q_tile, tl.trans(k_tile), input_precision=DOT_PRECISION) * sm_scale_log2
             mask_qk = offs_n[None, :] < N_kv
             if CAUSAL:
                 mask_qk = mask_qk & (offs_n[None, :] <= q_pos[:, None])
@@ -472,6 +710,8 @@ def _ssa_paged_decode_fwd_kernel(
     VPool_ptr,
     KScales_ptr,
     VScales_ptr,
+    KZeros_ptr,
+    VZeros_ptr,
     SlotIdx_ptr,
     LogicalIdx_ptr,
     NSteps_ptr,
@@ -494,6 +734,10 @@ def _ssa_paged_decode_fwd_kernel(
     stride_ks1,
     stride_vs0,
     stride_vs1,
+    stride_kz0,
+    stride_kz1,
+    stride_vz0,
+    stride_vz1,
     stride_sb,
     stride_sh,
     stride_sk,
@@ -516,10 +760,10 @@ def _ssa_paged_decode_fwd_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_D: tl.constexpr,
     CAUSAL: tl.constexpr,
-    IS_FP8: tl.constexpr,
+    QUANT_MODE: tl.constexpr,
     DOT_PRECISION: tl.constexpr,
 ):
-    """GQA-packed Split-KV paged decode kernel (N_q == 1) with optional FP8 dequant."""
+    """GQA-packed Split-KV paged decode kernel (N_q == 1) with optional FP8/INT8 dequant."""
     split_id = tl.program_id(0)
     pid_bh = tl.program_id(1)
     b_idx = pid_bh // H_kv
@@ -557,6 +801,8 @@ def _ssa_paged_decode_fwd_kernel(
 
     offs_n_local = tl.arange(0, BLOCK_N)
     offs_n_local_i64 = offs_n_local.to(tl.int64)
+    if QUANT_MODE != 0:
+        q_tile_f32 = q_tile.to(tl.float32)
 
     for step in range(step_start, step_end):
         step_i64 = step.to(tl.int64)
@@ -578,7 +824,7 @@ def _ssa_paged_decode_fwd_kernel(
                 other=0.0,
             )
 
-            if IS_FP8:
+            if QUANT_MODE == 1:
                 k_s = tl.load(
                     KScales_ptr + slot_i64 * stride_ks0 + offs_d_i64 * stride_ks1,
                     mask=mask_d,
@@ -587,13 +833,37 @@ def _ssa_paged_decode_fwd_kernel(
                 v_s = tl.load(
                     VScales_ptr + slot_i64 * stride_vs0 + offs_n_local_i64 * stride_vs1
                 ).to(tl.float32)
-                k_tile = (k_raw.to(tl.float32) * k_s[None, :]).to(Q_ptr.dtype.element_ty)
+                k_tile_f32 = k_raw.to(tl.float32) * k_s[None, :]
                 v_tile = (v_raw.to(tl.float32) * v_s[:, None]).to(Q_ptr.dtype.element_ty)
+                qk = tl.dot(q_tile_f32, tl.trans(k_tile_f32), input_precision=DOT_PRECISION) * sm_scale_log2
+            elif QUANT_MODE == 2:
+                k_s = tl.load(
+                    KScales_ptr + slot_i64 * stride_ks0 + offs_d_i64 * stride_ks1,
+                    mask=mask_d,
+                    other=1.0,
+                ).to(tl.float32)
+                k_z = tl.load(
+                    KZeros_ptr + slot_i64 * stride_kz0 + offs_d_i64 * stride_kz1,
+                    mask=mask_d,
+                    other=0.0,
+                ).to(tl.float32)
+                v_s = tl.load(
+                    VScales_ptr + slot_i64 * stride_vs0 + offs_n_local_i64 * stride_vs1
+                ).to(tl.float32)
+                v_z = tl.load(
+                    VZeros_ptr + slot_i64 * stride_vz0 + offs_n_local_i64 * stride_vz1
+                ).to(tl.float32)
+                qk_bias = tl.sum(q_tile_f32 * k_z[None, :], axis=1)
+                qk_res = tl.dot(
+                    q_tile_f32 * k_s[None, :],
+                    tl.trans(k_raw.to(tl.float32)),
+                    input_precision=DOT_PRECISION,
+                )
+                qk = (qk_res + qk_bias[:, None]) * sm_scale_log2
+                v_tile = (v_raw.to(tl.float32) * v_s[:, None] + v_z[:, None]).to(Q_ptr.dtype.element_ty)
             else:
-                k_tile = k_raw
+                qk = tl.dot(q_tile, tl.trans(k_raw), input_precision=DOT_PRECISION) * sm_scale_log2
                 v_tile = v_raw
-
-            qk = tl.dot(q_tile, tl.trans(k_tile), input_precision=DOT_PRECISION) * sm_scale_log2
             mask_qk = offs_n[None, :] < N_kv
             if CAUSAL:
                 mask_qk = mask_qk & (offs_n[None, :] <= q_offset)
@@ -640,6 +910,8 @@ def ssa_paged_attention_fwd_triton(
     block_size: int,
     k_scales: torch.Tensor | None = None,
     v_scales: torch.Tensor | None = None,
+    k_zeros: torch.Tensor | None = None,
+    v_zeros: torch.Tensor | None = None,
     sm_scale: float | None = None,
     causal: bool = True,
     q_offset: int = 0,
@@ -647,7 +919,7 @@ def ssa_paged_attention_fwd_triton(
     return_lse: bool = False,
     decode_num_splits: int | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    """Triton forward pass for paged FP8/BF16 block-sparse attention (prefill & decode)."""
+    """Triton forward pass for paged FP8/INT8/BF16 block-sparse attention (prefill & decode)."""
     if not (q.is_cuda and k_pool.is_cuda and v_pool.is_cuda):
         raise ValueError("ssa_paged_attention_fwd_triton requires CUDA tensors.")
 
@@ -657,11 +929,11 @@ def ssa_paged_attention_fwd_triton(
     qb = (1 if n_q == 1 else block_size) if q_block_size is None else q_block_size
     scale = (1.0 / math.sqrt(d)) if sm_scale is None else float(sm_scale)
     scale_log2 = scale * 1.4426950408889634
-    is_fp8 = k_pool.dtype == torch.float8_e4m3fn
+    quant_mode = 1 if k_pool.dtype == torch.float8_e4m3fn else (2 if k_pool.dtype == torch.int8 else 0)
 
-    if is_fp8:
+    if quant_mode in (1, 2):
         if k_scales is None or v_scales is None:
-            raise ValueError("k_scales and v_scales are required for FP8 paged pools.")
+            raise ValueError("k_scales and v_scales are required for FP8/INT8 paged pools.")
         ks_arg, vs_arg = k_scales, v_scales
     else:
         if k_pool.dtype != q.dtype:
@@ -669,6 +941,14 @@ def ssa_paged_attention_fwd_triton(
             v_pool = v_pool.to(q.dtype)
         ks_arg = torch.empty((1, d), device=q.device, dtype=torch.bfloat16)
         vs_arg = torch.empty((1, block_size), device=q.device, dtype=torch.bfloat16)
+
+    if quant_mode == 2:
+        if k_zeros is None or v_zeros is None:
+            raise ValueError("k_zeros and v_zeros are required for INT8 paged pools.")
+        kz_arg, vz_arg = k_zeros, v_zeros
+    else:
+        kz_arg = torch.empty((1, d), device=q.device, dtype=torch.float32)
+        vz_arg = torch.empty((1, block_size), device=q.device, dtype=torch.float32)
 
     block_d = max(16, triton.next_power_of_2(d))
     dot_precision = "ieee" if q.dtype == torch.float32 else "tf32"
@@ -695,6 +975,8 @@ def ssa_paged_attention_fwd_triton(
             v_pool,
             ks_arg,
             vs_arg,
+            kz_arg,
+            vz_arg,
             s_1,
             l_1,
             n_steps,
@@ -717,6 +999,10 @@ def ssa_paged_attention_fwd_triton(
             ks_arg.stride(1),
             vs_arg.stride(0),
             vs_arg.stride(1),
+            kz_arg.stride(0),
+            kz_arg.stride(1),
+            vz_arg.stride(0),
+            vz_arg.stride(1),
             s_1.stride(0),
             s_1.stride(1),
             s_1.stride(2),
@@ -739,7 +1025,7 @@ def ssa_paged_attention_fwd_triton(
             BLOCK_N=block_size,
             BLOCK_D=block_d,
             CAUSAL=causal,
-            IS_FP8=is_fp8,
+            QUANT_MODE=quant_mode,
             DOT_PRECISION=dot_precision,
             num_stages=1 if (q.dtype == torch.float32 or d > 128) else 2,
             num_warps=4,
@@ -768,6 +1054,8 @@ def ssa_paged_attention_fwd_triton(
             v_pool,
             ks_arg,
             vs_arg,
+            kz_arg,
+            vz_arg,
             slot_indices,
             logical_indices,
             n_steps,
@@ -792,6 +1080,10 @@ def ssa_paged_attention_fwd_triton(
             ks_arg.stride(1),
             vs_arg.stride(0),
             vs_arg.stride(1),
+            kz_arg.stride(0),
+            kz_arg.stride(1),
+            vz_arg.stride(0),
+            vz_arg.stride(1),
             slot_indices.stride(0),
             slot_indices.stride(1),
             slot_indices.stride(2),
@@ -816,7 +1108,7 @@ def ssa_paged_attention_fwd_triton(
             BLOCK_N=block_size,
             BLOCK_D=block_d,
             CAUSAL=causal,
-            IS_FP8=is_fp8,
+            QUANT_MODE=quant_mode,
             DOT_PRECISION=dot_precision,
         )
 

@@ -8,11 +8,15 @@ from typing import Literal
 import torch
 
 from kernels.fp8_quant import (
+    dequantize_k_block_int8_ref,
     dequantize_k_block_ref,
     dequantize_tensor_per_block_fp8,
+    quantize_k_block_int8_ref,
     quantize_k_block_ref,
+    quantize_kv_blocks_int8_triton,
     quantize_kv_blocks_triton,
     quantize_tensor_per_block_fp8,
+    quantize_v_block_int8_ref,
     quantize_v_block_ref,
     ssa_paged_attention_fwd_triton,
     ssa_paged_attention_ref,
@@ -68,8 +72,10 @@ class SSAKVCache:
 
         self.backend = resolve_kv_backend(config, self.device)
         self.is_fp8 = config.kv_dtype == "fp8"
+        self.is_int8 = config.kv_dtype == "int8"
+        self.is_quantized = self.is_fp8 or self.is_int8
         if config.kv_dtype == "int4":
-            raise NotImplementedError("INT4 cold store is reserved for a later milestone; use fp8 or bf16.")
+            raise NotImplementedError("INT4 cold store is reserved for a later milestone; use fp8, int8, or bf16.")
 
         hot_cap = (
             config.gpu_hot_blocks_per_head
@@ -155,7 +161,11 @@ class SSAKVCache:
         self._slot_base_gpu = self._slot_base.to(device=self.device, dtype=torch.int32)
 
         # Tier 1: GPU Hot Pool
-        pool_dtype = torch.float8_e4m3fn if self.is_fp8 else torch.bfloat16
+        pool_dtype = (
+            torch.float8_e4m3fn
+            if self.is_fp8
+            else (torch.int8 if self.is_int8 else torch.bfloat16)
+        )
         self.k_pool = torch.zeros(
             (self.total_gpu_slots, self.block_size, self.head_dim),
             device=self.device,
@@ -166,16 +176,28 @@ class SSAKVCache:
             device=self.device,
             dtype=pool_dtype,
         )
-        if self.is_fp8:
+        if self.is_quantized:
+            scale_dt = torch.float32 if self.is_int8 else torch.bfloat16
             self.k_scales: torch.Tensor | None = torch.ones(
-                (self.total_gpu_slots, self.head_dim), device=self.device, dtype=torch.bfloat16
+                (self.total_gpu_slots, self.head_dim), device=self.device, dtype=scale_dt
             )
             self.v_scales: torch.Tensor | None = torch.ones(
-                (self.total_gpu_slots, self.block_size), device=self.device, dtype=torch.bfloat16
+                (self.total_gpu_slots, self.block_size), device=self.device, dtype=scale_dt
             )
         else:
             self.k_scales = None
             self.v_scales = None
+
+        if self.is_int8:
+            self.k_zeros: torch.Tensor | None = torch.zeros(
+                (self.total_gpu_slots, self.head_dim), device=self.device, dtype=torch.float32
+            )
+            self.v_zeros: torch.Tensor | None = torch.zeros(
+                (self.total_gpu_slots, self.block_size), device=self.device, dtype=torch.float32
+            )
+        else:
+            self.k_zeros = None
+            self.v_zeros = None
 
         # Lossless bf16 active partial-tail staging buffer
         self.tail_k_buf = torch.zeros(
@@ -189,8 +211,8 @@ class SSAKVCache:
             dtype=torch.bfloat16,
         )
 
-        # Optional hybrid lossless BF16 sink + recent-window ring buffer when kv_dtype == "fp8"
-        self.bf16_recent_blocks = config.bf16_recent_blocks if self.is_fp8 else 0
+        # Optional hybrid lossless BF16 sink + recent-window ring buffer when kv_dtype in ("fp8", "int8")
+        self.bf16_recent_blocks = config.bf16_recent_blocks if self.is_quantized else 0
         self.bf16_sink_blocks = config.n_sink_blocks if self.bf16_recent_blocks > 0 else 0
         if self.bf16_recent_blocks > 0:
             self._bf16_slots_per_head = self.bf16_sink_blocks + self.bf16_recent_blocks
@@ -326,6 +348,8 @@ class SSAKVCache:
         self.cpu_v_pool: torch.Tensor | None = None
         self.cpu_k_scales: torch.Tensor | None = None
         self.cpu_v_scales: torch.Tensor | None = None
+        self.cpu_k_zeros: torch.Tensor | None = None
+        self.cpu_v_zeros: torch.Tensor | None = None
         self.cpu_block_table: torch.Tensor | None = None
         self._cpu_capacity = 0
         self._cpu_used = 0
@@ -348,7 +372,11 @@ class SSAKVCache:
         if needed <= self._cpu_capacity:
             return
         new_cap = max(64, self._cpu_capacity * 2, needed + 32)
-        pool_dtype = torch.float8_e4m3fn if self.is_fp8 else torch.bfloat16
+        pool_dtype = (
+            torch.float8_e4m3fn
+            if self.is_fp8
+            else (torch.int8 if self.is_int8 else torch.bfloat16)
+        )
 
         def _alloc_cpu(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
             t = torch.empty(shape, dtype=dtype, device="cpu")
@@ -362,14 +390,24 @@ class SSAKVCache:
         self.cpu_k_pool = new_k
         self.cpu_v_pool = new_v
 
-        if self.is_fp8:
-            new_ks = _alloc_cpu((new_cap, self.head_dim), torch.bfloat16)
-            new_vs = _alloc_cpu((new_cap, self.block_size), torch.bfloat16)
+        if self.is_quantized:
+            scale_dt = torch.float32 if self.is_int8 else torch.bfloat16
+            new_ks = _alloc_cpu((new_cap, self.head_dim), scale_dt)
+            new_vs = _alloc_cpu((new_cap, self.block_size), scale_dt)
             if self.cpu_k_scales is not None and self._cpu_used > 0:
                 new_ks[: self._cpu_used].copy_(self.cpu_k_scales[: self._cpu_used])
                 new_vs[: self._cpu_used].copy_(self.cpu_v_scales[: self._cpu_used])  # type: ignore[index]
             self.cpu_k_scales = new_ks
             self.cpu_v_scales = new_vs
+
+        if self.is_int8:
+            new_kz = _alloc_cpu((new_cap, self.head_dim), torch.float32)
+            new_vz = _alloc_cpu((new_cap, self.block_size), torch.float32)
+            if self.cpu_k_zeros is not None and self._cpu_used > 0:
+                new_kz[: self._cpu_used].copy_(self.cpu_k_zeros[: self._cpu_used])
+                new_vz[: self._cpu_used].copy_(self.cpu_v_zeros[: self._cpu_used])  # type: ignore[index]
+            self.cpu_k_zeros = new_kz
+            self.cpu_v_zeros = new_vz
         self._cpu_capacity = new_cap
 
     def _pinned_blocks(self, cur_num_blocks: int) -> set[int]:
@@ -416,7 +454,7 @@ class SSAKVCache:
                     with torch.cuda.stream(self.copy_stream):
                         self.cpu_k_pool[cpu_slot].copy_(self.k_pool[ev_slot], non_blocking=True)
                         self.cpu_v_pool[cpu_slot].copy_(self.v_pool[ev_slot], non_blocking=True)
-                        if self.is_fp8:
+                        if self.is_quantized:
                             assert (
                                 self.k_scales is not None
                                 and self.v_scales is not None
@@ -425,11 +463,20 @@ class SSAKVCache:
                             )
                             self.cpu_k_scales[cpu_slot].copy_(self.k_scales[ev_slot], non_blocking=True)
                             self.cpu_v_scales[cpu_slot].copy_(self.v_scales[ev_slot], non_blocking=True)
+                        if self.is_int8:
+                            assert (
+                                self.k_zeros is not None
+                                and self.v_zeros is not None
+                                and self.cpu_k_zeros is not None
+                                and self.cpu_v_zeros is not None
+                            )
+                            self.cpu_k_zeros[cpu_slot].copy_(self.k_zeros[ev_slot], non_blocking=True)
+                            self.cpu_v_zeros[cpu_slot].copy_(self.v_zeros[ev_slot], non_blocking=True)
                     self.copy_stream.synchronize()
                 else:
                     self.cpu_k_pool[cpu_slot].copy_(self.k_pool[ev_slot])
                     self.cpu_v_pool[cpu_slot].copy_(self.v_pool[ev_slot])
-                    if self.is_fp8:
+                    if self.is_quantized:
                         assert (
                             self.k_scales is not None
                             and self.v_scales is not None
@@ -438,6 +485,15 @@ class SSAKVCache:
                         )
                         self.cpu_k_scales[cpu_slot].copy_(self.k_scales[ev_slot])
                         self.cpu_v_scales[cpu_slot].copy_(self.v_scales[ev_slot])
+                    if self.is_int8:
+                        assert (
+                            self.k_zeros is not None
+                            and self.v_zeros is not None
+                            and self.cpu_k_zeros is not None
+                            and self.cpu_v_zeros is not None
+                        )
+                        self.cpu_k_zeros[cpu_slot].copy_(self.k_zeros[ev_slot])
+                        self.cpu_v_zeros[cpu_slot].copy_(self.v_zeros[ev_slot])
                 self.cpu_block_table[ret_id, b_idx, ev_blk] = cpu_slot
                 self.stats["offloads"] += 1
             self.gpu_block_table[ret_id, b_idx, ev_blk] = -1
@@ -497,6 +553,24 @@ class SSAKVCache:
             self.v_pool[slot_t] = v_fp8
             self.k_scales[slot_t] = k_sc
             self.v_scales[slot_t] = v_sc
+        elif self.is_int8:
+            assert (
+                self.k_scales is not None
+                and self.v_scales is not None
+                and self.k_zeros is not None
+                and self.v_zeros is not None
+            )
+            if self.device.type == "cuda":
+                k_i8, k_sc, k_zr, v_i8, v_sc, v_zr = quantize_kv_blocks_int8_triton(k_blks, v_blks)
+            else:
+                k_i8, k_sc, k_zr = quantize_k_block_int8_ref(k_blks)
+                v_i8, v_sc, v_zr = quantize_v_block_int8_ref(v_blks)
+            self.k_pool[slot_t] = k_i8
+            self.v_pool[slot_t] = v_i8
+            self.k_scales[slot_t] = k_sc
+            self.v_scales[slot_t] = v_sc
+            self.k_zeros[slot_t] = k_zr
+            self.v_zeros[slot_t] = v_zr
         else:
             self.k_pool[slot_t] = k_blks.to(self.k_pool.dtype)
             self.v_pool[slot_t] = v_blks.to(self.v_pool.dtype)
@@ -627,6 +701,20 @@ class SSAKVCache:
             q_v = q_v.view(self.batch_size, self.h_kv, m_touch, self.block_size, self.head_dim)
             q_ks = q_ks.view(self.batch_size, self.h_kv, m_touch, self.head_dim)
             q_vs = q_vs.view(self.batch_size, self.h_kv, m_touch, self.block_size)
+            q_kz = None
+            q_vz = None
+        elif self.is_int8:
+            if self.device.type == "cuda":
+                q_k, q_ks, q_kz, q_v, q_vs, q_vz = quantize_kv_blocks_int8_triton(flat_k, flat_v)
+            else:
+                q_k, q_ks, q_kz = quantize_k_block_int8_ref(flat_k)
+                q_v, q_vs, q_vz = quantize_v_block_int8_ref(flat_v)
+            q_k = q_k.view(self.batch_size, self.h_kv, m_touch, self.block_size, self.head_dim)
+            q_v = q_v.view(self.batch_size, self.h_kv, m_touch, self.block_size, self.head_dim)
+            q_ks = q_ks.view(self.batch_size, self.h_kv, m_touch, self.head_dim)
+            q_vs = q_vs.view(self.batch_size, self.h_kv, m_touch, self.block_size)
+            q_kz = q_kz.view(self.batch_size, self.h_kv, m_touch, self.head_dim)
+            q_vz = q_vz.view(self.batch_size, self.h_kv, m_touch, self.block_size)
         else:
             q_k = flat_k.to(self.k_pool.dtype).view(
                 self.batch_size, self.h_kv, m_touch, self.block_size, self.head_dim
@@ -636,6 +724,8 @@ class SSAKVCache:
             )
             q_ks = None
             q_vs = None
+            q_kz = None
+            q_vz = None
 
         ret_range = self._layer_ret_range[layer_idx]
         if self._is_direct_ret_map and ret_range is not None:
@@ -647,7 +737,7 @@ class SSAKVCache:
             ).reshape(-1)
             self.k_pool[slot_ids] = q_k.reshape(-1, self.block_size, self.head_dim)
             self.v_pool[slot_ids] = q_v.reshape(-1, self.block_size, self.head_dim)
-            if self.is_fp8:
+            if self.is_quantized:
                 assert (
                     self.k_scales is not None
                     and self.v_scales is not None
@@ -656,6 +746,15 @@ class SSAKVCache:
                 )
                 self.k_scales[slot_ids] = q_ks.reshape(-1, self.head_dim)
                 self.v_scales[slot_ids] = q_vs.reshape(-1, self.block_size)
+            if self.is_int8:
+                assert (
+                    self.k_zeros is not None
+                    and self.v_zeros is not None
+                    and q_kz is not None
+                    and q_vz is not None
+                )
+                self.k_zeros[slot_ids] = q_kz.reshape(-1, self.head_dim)
+                self.v_zeros[slot_ids] = q_vz.reshape(-1, self.block_size)
             self.gpu_block_table[r0:r1, :, first_blk : last_blk + 1] = (
                 self._slot_base_gpu[layer_idx].transpose(0, 1).unsqueeze(-1)
                 + blk_arange.to(torch.int32).view(1, 1, m_touch)
@@ -677,7 +776,7 @@ class SSAKVCache:
                             slot = base + (blk_idx % self.c_stream)
                         self.k_pool[slot].copy_(q_k[b_idx, h_idx, idx_pos])
                         self.v_pool[slot].copy_(q_v[b_idx, h_idx, idx_pos])
-                        if self.is_fp8:
+                        if self.is_quantized:
                             assert (
                                 self.k_scales is not None
                                 and self.v_scales is not None
@@ -686,6 +785,15 @@ class SSAKVCache:
                             )
                             self.k_scales[slot].copy_(q_ks[b_idx, h_idx, idx_pos])
                             self.v_scales[slot].copy_(q_vs[b_idx, h_idx, idx_pos])
+                        if self.is_int8:
+                            assert (
+                                self.k_zeros is not None
+                                and self.v_zeros is not None
+                                and q_kz is not None
+                                and q_vz is not None
+                            )
+                            self.k_zeros[slot].copy_(q_kz[b_idx, h_idx, idx_pos])
+                            self.v_zeros[slot].copy_(q_vz[b_idx, h_idx, idx_pos])
 
         # Update Tier-2 2-level routing index & optional landmarks for Retrieval Heads
         last_valid = new_len - last_blk * self.block_size
@@ -988,6 +1096,14 @@ class SSAKVCache:
                         k_chunk[:, h_idx] = dequantize_k_block_ref(
                             self.k_pool[slots], self.k_scales[slots], out_dtype=torch.bfloat16
                         )
+                    elif self.is_int8:
+                        assert self.k_scales is not None and self.k_zeros is not None
+                        k_chunk[:, h_idx] = dequantize_k_block_int8_ref(
+                            self.k_pool[slots],
+                            self.k_scales[slots],
+                            self.k_zeros[slots],
+                            out_dtype=torch.bfloat16,
+                        )
                     else:
                         k_chunk[:, h_idx] = self.k_pool[slots]
                 elif ret_id < 0:
@@ -1002,6 +1118,14 @@ class SSAKVCache:
                             k_chunk[in_ring, h_idx] = dequantize_k_block_ref(
                                 self.k_pool[slots], self.k_scales[slots], out_dtype=torch.bfloat16
                             )
+                        elif self.is_int8:
+                            assert self.k_scales is not None and self.k_zeros is not None
+                            k_chunk[in_ring, h_idx] = dequantize_k_block_int8_ref(
+                                self.k_pool[slots],
+                                self.k_scales[slots],
+                                self.k_zeros[slots],
+                                out_dtype=torch.bfloat16,
+                            )
                         else:
                             k_chunk[in_ring, h_idx] = self.k_pool[slots]
                 else:
@@ -1013,6 +1137,14 @@ class SSAKVCache:
                             assert self.k_scales is not None
                             k_chunk[on_gpu, h_idx] = dequantize_k_block_ref(
                                 self.k_pool[g_s], self.k_scales[g_s], out_dtype=torch.bfloat16
+                            )
+                        elif self.is_int8:
+                            assert self.k_scales is not None and self.k_zeros is not None
+                            k_chunk[on_gpu, h_idx] = dequantize_k_block_int8_ref(
+                                self.k_pool[g_s],
+                                self.k_scales[g_s],
+                                self.k_zeros[g_s],
+                                out_dtype=torch.bfloat16,
                             )
                         else:
                             k_chunk[on_gpu, h_idx] = self.k_pool[g_s]
@@ -1036,6 +1168,13 @@ class SSAKVCache:
                                 c_sc = self.cpu_k_scales[c_s].to(self.device)
                                 k_chunk[on_cpu, h_idx] = dequantize_k_block_ref(
                                     c_k, c_sc, out_dtype=torch.bfloat16
+                                )
+                            elif self.is_int8:
+                                assert self.cpu_k_scales is not None and self.cpu_k_zeros is not None
+                                c_sc = self.cpu_k_scales[c_s].to(self.device)
+                                c_zr = self.cpu_k_zeros[c_s].to(self.device)
+                                k_chunk[on_cpu, h_idx] = dequantize_k_block_int8_ref(
+                                    c_k, c_sc, c_zr, out_dtype=torch.bfloat16
                                 )
                             else:
                                 k_chunk[on_cpu, h_idx] = c_k
@@ -1128,7 +1267,7 @@ class SSAKVCache:
                                     self.v_pool[gpu_slot].copy_(
                                         self.cpu_v_pool[cpu_slot], non_blocking=True
                                     )
-                                    if self.is_fp8:
+                                    if self.is_quantized:
                                         assert (
                                             self.k_scales is not None
                                             and self.v_scales is not None
@@ -1141,10 +1280,23 @@ class SSAKVCache:
                                         self.v_scales[gpu_slot].copy_(
                                             self.cpu_v_scales[cpu_slot], non_blocking=True
                                         )
+                                    if self.is_int8:
+                                        assert (
+                                            self.k_zeros is not None
+                                            and self.v_zeros is not None
+                                            and self.cpu_k_zeros is not None
+                                            and self.cpu_v_zeros is not None
+                                        )
+                                        self.k_zeros[gpu_slot].copy_(
+                                            self.cpu_k_zeros[cpu_slot], non_blocking=True
+                                        )
+                                        self.v_zeros[gpu_slot].copy_(
+                                            self.cpu_v_zeros[cpu_slot], non_blocking=True
+                                        )
                             else:
                                 self.k_pool[gpu_slot].copy_(self.cpu_k_pool[cpu_slot])
                                 self.v_pool[gpu_slot].copy_(self.cpu_v_pool[cpu_slot])
-                                if self.is_fp8:
+                                if self.is_quantized:
                                     assert (
                                         self.k_scales is not None
                                         and self.v_scales is not None
@@ -1153,6 +1305,15 @@ class SSAKVCache:
                                     )
                                     self.k_scales[gpu_slot].copy_(self.cpu_k_scales[cpu_slot])
                                     self.v_scales[gpu_slot].copy_(self.cpu_v_scales[cpu_slot])
+                                if self.is_int8:
+                                    assert (
+                                        self.k_zeros is not None
+                                        and self.v_zeros is not None
+                                        and self.cpu_k_zeros is not None
+                                        and self.cpu_v_zeros is not None
+                                    )
+                                    self.k_zeros[gpu_slot].copy_(self.cpu_k_zeros[cpu_slot])
+                                    self.v_zeros[gpu_slot].copy_(self.cpu_v_zeros[cpu_slot])
                             self.stats["reloads"] += 1
                             did_reload = True
 
@@ -1181,6 +1342,8 @@ class SSAKVCache:
         q_offset: int,
         q_block_size: int | None,
         return_lse: bool,
+        k_zeros: torch.Tensor | None = None,
+        v_zeros: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         if self.device.type == "cuda":
             return ssa_paged_attention_fwd_triton(
@@ -1193,6 +1356,8 @@ class SSAKVCache:
                 block_size=self.block_size,
                 k_scales=k_scales,
                 v_scales=v_scales,
+                k_zeros=k_zeros,
+                v_zeros=v_zeros,
                 causal=causal,
                 q_offset=q_offset,
                 q_block_size=q_block_size,
@@ -1208,6 +1373,8 @@ class SSAKVCache:
             block_size=self.block_size,
             k_scales=k_scales,
             v_scales=v_scales,
+            k_zeros=k_zeros,
+            v_zeros=v_zeros,
             causal=causal,
             q_offset=q_offset,
             q_block_size=q_block_size,
@@ -1291,6 +1458,8 @@ class SSAKVCache:
                 q_offset,
                 q_block_size,
                 True,
+                k_zeros=self.k_zeros,
+                v_zeros=self.v_zeros,
             )
             o_rec, lse_rec = self._run_paged_attn(
                 q,
@@ -1338,6 +1507,8 @@ class SSAKVCache:
             q_offset,
             q_block_size,
             return_lse,
+            k_zeros=self.k_zeros,
+            v_zeros=self.v_zeros,
         )
 
     def memory_stats(self) -> dict[str, int]:
@@ -1350,6 +1521,8 @@ class SSAKVCache:
             + _nbytes(self.v_pool)
             + _nbytes(self.k_scales)
             + _nbytes(self.v_scales)
+            + _nbytes(self.k_zeros)
+            + _nbytes(self.v_zeros)
             + _nbytes(self.tail_k_buf)
             + _nbytes(self.tail_v_buf)
             + _nbytes(self.bf16_k_pool)
@@ -1373,6 +1546,8 @@ class SSAKVCache:
             + _nbytes(self.cpu_v_pool)
             + _nbytes(self.cpu_k_scales)
             + _nbytes(self.cpu_v_scales)
+            + _nbytes(self.cpu_k_zeros)
+            + _nbytes(self.cpu_v_zeros)
             + _nbytes(self.cpu_block_table)
         )
         return {

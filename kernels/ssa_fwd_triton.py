@@ -75,6 +75,7 @@ _PREFILL_AUTOTUNE_CONFIGS = [
     triton.Config({"BLOCK_M": 64}, num_stages=3, num_warps=8),
     triton.Config({"BLOCK_M": 64}, num_stages=3, num_warps=4),
     triton.Config({"BLOCK_M": 64}, num_stages=2, num_warps=4),
+    triton.Config({"BLOCK_M": 64}, num_stages=1, num_warps=4),
     triton.Config({"BLOCK_M": 32}, num_stages=2, num_warps=4),
     triton.Config({"BLOCK_M": 32}, num_stages=1, num_warps=4),
     triton.Config({"BLOCK_M": 16}, num_stages=2, num_warps=4),
@@ -97,13 +98,13 @@ def _prune_prefill_configs(configs, named_args, **kwargs):
     qb = int(all_args["Q_BLOCK_SIZE"])
     bn = int(all_args["BLOCK_N"])
     bd = int(all_args["BLOCK_D"])
-    is_fp8 = bool(all_args.get("IS_FP8", False))
+    is_quant = bool(all_args.get("IS_FP8", False)) or int(all_args.get("QUANT_MODE", 0)) != 0
 
     props = torch.cuda.get_device_properties(q_tensor.device)
     smem_limit = int(
         getattr(props, "shared_memory_per_block_optin", props.shared_memory_per_block)
     )
-    budget = int(smem_limit * (0.80 if is_fp8 else 0.85))
+    budget = int(smem_limit * (0.80 if is_quant else 0.85))
     elem_bytes = q_tensor.element_size()
 
     pruned = []
@@ -112,9 +113,13 @@ def _prune_prefill_configs(configs, named_args, **kwargs):
         stages = int(cfg.num_stages)
         if qb >= 16 and (bm > qb or qb % bm != 0):
             continue
-        if is_fp8 and bd > 128 and stages > 1:
+        if is_quant and bd > 128 and stages > 1:
             continue
-        sram_bytes = elem_bytes * bd * (bm + 2 * stages * bn)
+        if is_quant:
+            # Account for fp32 q_tile_f32 / k_tile_f32 TF32 dot operands
+            sram_bytes = max(elem_bytes, 4) * bd * (bm + stages * bn) + elem_bytes * bd * stages * bn
+        else:
+            sram_bytes = elem_bytes * bd * (bm + 2 * stages * bn)
         if sram_bytes <= budget:
             pruned.append(cfg)
 

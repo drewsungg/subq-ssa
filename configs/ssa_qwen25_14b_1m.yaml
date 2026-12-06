@@ -6,7 +6,9 @@ head_dim: 128
 qk_norm: false
 
 block_size: 64
-superblock_size: 4096
+superblock_size: 1024
+top_k_superblocks: 64
+rope_mitigation: "hybrid_center"
 n_sink_blocks: 1
 n_window_blocks: 8
 k_min: 16
@@ -14,12 +16,12 @@ k_max: 64
 selection_mode: "topk"
 nucleus_tau: 0.95
 router_type: "envelope"
-envelope_lambda: 1.0
+envelope_lambda: 0.5
 fusion_mode: "unified"
 
 enable_duo_attention: false
-kv_dtype: "fp8"
+kv_dtype: "int8"
 kv_backend: "unified_zero_copy"
 gpu_hot_blocks_per_head: 512
-bf16_recent_blocks: 32
+bf16_recent_blocks: 0
 max_context_length: 1048576

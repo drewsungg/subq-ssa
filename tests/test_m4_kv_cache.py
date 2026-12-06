@@ -10,10 +10,15 @@ import torch
 import torch.nn.functional as F
 
 from kernels.fp8_quant import (
+    dequantize_k_block_int8_ref,
     dequantize_k_block_ref,
+    dequantize_v_block_int8_ref,
     dequantize_v_block_ref,
+    quantize_k_block_int8_ref,
     quantize_k_block_ref,
+    quantize_kv_blocks_int8_triton,
     quantize_kv_blocks_triton,
+    quantize_v_block_int8_ref,
     quantize_v_block_ref,
     ssa_paged_attention_fwd_triton,
     ssa_paged_attention_ref,
@@ -76,7 +81,7 @@ def test_kivi_fp8_quant_dequant_triton_vs_ref(
 @pytest.mark.parametrize("seq_len", [500, 512])
 @pytest.mark.parametrize("gqa_ratio", [1, 4, 7])
 @pytest.mark.parametrize("head_dim", [64, 128])
-@pytest.mark.parametrize("kv_dtype", ["bf16", "fp8"])
+@pytest.mark.parametrize("kv_dtype", ["bf16", "fp8", "int8"])
 def test_paged_attention_bf16_and_fp8_parity(
     seq_len: int,
     gqa_ratio: int,
@@ -130,6 +135,8 @@ def test_paged_attention_bf16_and_fp8_parity(
             block_size=blk_sz,
             k_scales=cache.k_scales,
             v_scales=cache.v_scales,
+            k_zeros=cache.k_zeros,
+            v_zeros=cache.v_zeros,
             causal=True,
         )
         o_paged_tri = ssa_paged_attention_fwd_triton(
@@ -142,15 +149,17 @@ def test_paged_attention_bf16_and_fp8_parity(
             block_size=blk_sz,
             k_scales=cache.k_scales,
             v_scales=cache.v_scales,
+            k_zeros=cache.k_zeros,
+            v_zeros=cache.v_zeros,
             causal=True,
         )
 
-    atol_ref = 1e-2 if kv_dtype == "bf16" else 1.2e-1
-    rtol_ref = 1e-2 if kv_dtype == "bf16" else 8e-2
+    atol_ref = 1e-2 if kv_dtype == "bf16" else (2.5e-2 if kv_dtype == "int8" else 1.2e-1)
+    rtol_ref = 1e-2 if kv_dtype == "bf16" else (2e-2 if kv_dtype == "int8" else 8e-2)
     assert torch.allclose(o_paged_tri, o_paged_ref, atol=1e-2, rtol=1e-2)
     assert torch.allclose(o_paged_tri, o_ref, atol=atol_ref, rtol=rtol_ref)
     cos = F.cosine_similarity(o_paged_tri.float().flatten(), o_ref.float().flatten(), dim=0)
-    assert cos > (0.9999 if kv_dtype == "bf16" else 0.999)
+    assert cos > (0.9999 if kv_dtype in ("bf16", "int8") else 0.999)
 
     # Single-token decode at final position
     with torch.no_grad():
@@ -162,7 +171,7 @@ def test_paged_attention_bf16_and_fp8_parity(
     assert torch.allclose(o_dec_tri, o_dec_ref, atol=atol_ref, rtol=rtol_ref)
 
 
-@pytest.mark.parametrize("kv_dtype", ["bf16", "fp8"])
+@pytest.mark.parametrize("kv_dtype", ["bf16", "fp8", "int8"])
 @pytest.mark.parametrize("kv_backend", ["unified_zero_copy", "offload_lossless"])
 def test_chunked_prefill_plus_incremental_decode_equivalence(
     kv_dtype: str,
@@ -464,3 +473,150 @@ def test_fp8_with_bf16_sink_and_recent_window_parity(cuda_device: torch.device) 
         err_hyb = (o_hyb_l.float() - o_ref_l.float()).abs().mean().item()
         err_fp8 = (o_fp8_l.float() - o_ref_l.float()).abs().mean().item()
         assert err_hyb <= err_fp8 + 1e-3
+
+
+@pytest.mark.parametrize("head_dim", [64, 128])
+def test_kivi_int8_quant_dequant_triton_vs_ref(
+    head_dim: int,
+    cuda_device: torch.device,
+) -> None:
+    """Verify Triton asymmetric INT8 quantization matches ref and beats FP8 >10x on DC outliers."""
+    num_blks, blk_sz = 16, 64
+    k = torch.randn(num_blks, blk_sz, head_dim, device=cuda_device, dtype=torch.bfloat16)
+    v = torch.randn(num_blks, blk_sz, head_dim, device=cuda_device, dtype=torch.bfloat16)
+    k[:, :, 0] += 422.0
+    k[:, :, 1] -= 172.0
+    v[:, :, 0] += 25.0
+
+    k_i8_ref, k_sc_ref, k_zr_ref = quantize_k_block_int8_ref(k)
+    v_i8_ref, v_sc_ref, v_zr_ref = quantize_v_block_int8_ref(v)
+    k_i8_tri, k_sc_tri, k_zr_tri, v_i8_tri, v_sc_tri, v_zr_tri = quantize_kv_blocks_int8_triton(k, v)
+
+    assert torch.allclose(k_sc_tri, k_sc_ref, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(k_zr_tri, k_zr_ref, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(v_sc_tri, v_sc_ref, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(v_zr_tri, v_zr_ref, atol=1e-6, rtol=1e-6)
+
+    k_dq_ref = dequantize_k_block_int8_ref(k_i8_ref, k_sc_ref, k_zr_ref)
+    k_dq_tri = dequantize_k_block_int8_ref(k_i8_tri, k_sc_tri, k_zr_tri)
+    v_dq_ref = dequantize_v_block_int8_ref(v_i8_ref, v_sc_ref, v_zr_ref)
+    v_dq_tri = dequantize_v_block_int8_ref(v_i8_tri, v_sc_tri, v_zr_tri)
+
+    assert F.cosine_similarity(k_dq_tri.float().flatten(), k_dq_ref.float().flatten(), dim=0) > 0.999999
+    assert F.cosine_similarity(v_dq_tri.float().flatten(), v_dq_ref.float().flatten(), dim=0) > 0.999999
+
+    k_fp8, k_sc_fp8, _, _ = quantize_kv_blocks_triton(k, v)
+    k_dq_fp8 = dequantize_k_block_ref(k_fp8, k_sc_fp8)
+    rmse_int8 = (k_dq_tri.float() - k.float()).pow(2).mean().sqrt().item()
+    rmse_fp8 = (k_dq_fp8.float() - k.float()).pow(2).mean().sqrt().item()
+    assert rmse_fp8 > 10.0 * rmse_int8
+
+
+def test_high_lse_outlier_fp8_and_int8_parity(cuda_device: torch.device) -> None:
+    """Reproduce Qwen2.5-7B k_max=422 / lse~5000 regime and verify FP8/INT8 prefill + decode parity."""
+    bsz, n_tok, h_q, h_kv, d, blk_sz = 1, 4096, 28, 4, 128, 64
+    m_kv = n_tok // blk_sz
+    torch.manual_seed(0)
+
+    q = torch.randn(bsz, n_tok, h_q, d, device=cuda_device, dtype=torch.bfloat16) * 2.0
+    k = torch.randn(bsz, n_tok, h_kv, d, device=cuda_device, dtype=torch.bfloat16) * 1.5
+    v = torch.randn(bsz, n_tok, h_kv, d, device=cuda_device, dtype=torch.bfloat16) * 1.5
+    k[:, :, :, 0] += 172.0
+    k[:, :, :, 1] -= 422.0
+    k[:, :, :, 2] += 120.0
+    q[:, :, :, 0] += 160.0
+    q[:, :, :, 1] -= 40.0
+    q[:, :, :, 2] += 80.0
+
+    def _run_cache(kv_dtype: str, rec_blks: int) -> tuple[SSAKVCache, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        cfg = SSAConfig(
+            num_hidden_layers=1,
+            num_attention_heads=h_q,
+            num_key_value_heads=h_kv,
+            head_dim=d,
+            qk_norm=False,
+            block_size=blk_sz,
+            superblock_size=256,
+            n_sink_blocks=1,
+            n_window_blocks=8,
+            k_min=16,
+            k_max=64,
+            router_type="envelope",
+            fusion_mode="unified",
+            kv_dtype=kv_dtype,  # type: ignore[arg-type]
+            kv_backend="unified_zero_copy",
+            bf16_recent_blocks=rec_blks,
+            max_context_length=n_tok + 64,
+        )
+        c = SSAKVCache(cfg, batch_size=bsz, device=cuda_device, max_seq_len=n_tok + 64, num_layers=1)
+        c.append(0, k, v)
+        idx_pre = torch.arange(m_kv, device=cuda_device, dtype=torch.int32).view(1, 1, 1, m_kv).expand(
+            bsz, h_kv, 1, m_kv
+        ).contiguous()
+        o_pre, lse_pre = c.attend(
+            0, q[:, -blk_sz:], idx_pre, q_offset=n_tok - blk_sz, causal=True, q_block_size=blk_sz, return_lse=True
+        )
+        o_dec, lse_dec = c.attend(
+            0, q[:, -1:], idx_pre, q_offset=n_tok - 1, causal=True, q_block_size=1, return_lse=True
+        )
+        return c, o_pre, lse_pre, o_dec, lse_dec
+
+    with torch.no_grad():
+        _, o_bf_pre, lse_bf_pre, o_bf_dec, lse_bf_dec = _run_cache("bf16", 0)
+        c_fp8, _, _, _, _ = _run_cache("fp8", 16)
+        c_i8_r16, o_i8_r16_pre, lse_i8_r16_pre, o_i8_r16_dec, lse_i8_r16_dec = _run_cache("int8", 16)
+        _, o_i8_r0_pre, lse_i8_r0_pre, o_i8_r0_dec, lse_i8_r0_dec = _run_cache("int8", 0)
+
+        far_log = torch.arange(1, 48, device=cuda_device, dtype=torch.int32).view(1, 1, 1, -1).expand(
+            bsz, h_kv, 1, -1
+        ).contiguous()
+        for c_obj in (c_fp8, c_i8_r16):
+            far_slots = c_obj.resolve_slots(0, far_log)
+            for q_in, q_off, qb in [(q[:, -blk_sz:], n_tok - blk_sz, blk_sz), (q[:, -1:], n_tok - 1, 1)]:
+                o_t, lse_t = ssa_paged_attention_fwd_triton(
+                    q_in,
+                    c_obj.k_pool,
+                    c_obj.v_pool,
+                    far_slots,
+                    far_log,
+                    seq_len=n_tok,
+                    block_size=blk_sz,
+                    k_scales=c_obj.k_scales,
+                    v_scales=c_obj.v_scales,
+                    k_zeros=c_obj.k_zeros,
+                    v_zeros=c_obj.v_zeros,
+                    causal=True,
+                    q_offset=q_off,
+                    q_block_size=qb,
+                    return_lse=True,
+                )
+                o_r, lse_r = ssa_paged_attention_ref(
+                    q_in,
+                    c_obj.k_pool,
+                    c_obj.v_pool,
+                    far_slots,
+                    far_log,
+                    seq_len=n_tok,
+                    block_size=blk_sz,
+                    k_scales=c_obj.k_scales,
+                    v_scales=c_obj.v_scales,
+                    k_zeros=c_obj.k_zeros,
+                    v_zeros=c_obj.v_zeros,
+                    causal=True,
+                    q_offset=q_off,
+                    q_block_size=qb,
+                    return_lse=True,
+                )
+                assert (lse_t - lse_r).abs().max().item() < 0.1
+                assert F.cosine_similarity(o_t.float().reshape(-1, d), o_r.float().reshape(-1, d), dim=-1).min().item() > 0.999
+
+        for o_i8, lse_i8, o_bf, lse_bf in [
+            (o_i8_r16_pre, lse_i8_r16_pre, o_bf_pre, lse_bf_pre),
+            (o_i8_r0_pre, lse_i8_r0_pre, o_bf_pre, lse_bf_pre),
+            (o_i8_r16_dec, lse_i8_r16_dec, o_bf_dec, lse_bf_dec),
+            (o_i8_r0_dec, lse_i8_r0_dec, o_bf_dec, lse_bf_dec),
+        ]:
+            cos = F.cosine_similarity(o_i8.float().reshape(-1, d), o_bf.float().reshape(-1, d), dim=-1)
+            assert cos.mean().item() > 0.999
+            assert cos.min().item() > 0.98
+            assert (lse_i8 - lse_bf).abs().max().item() < 0.25

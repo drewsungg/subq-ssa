@@ -197,7 +197,9 @@ def select_storage_policy(
         return "evict_sublinear", "pure_gpu_evict", explicit_hot_blocks or 512
 
     # kv_backend_arg == "auto": fit inside GPU VRAM if headroom exists, else offload_lossless
-    bytes_per_kv_tok = 2 * h_kv * head_dim * (1.08 if mode == "ssa_fp8" else 2.0)
+    bytes_per_kv_tok = 2 * h_kv * head_dim * (
+        1.08 if mode == "ssa_fp8" else (1.15 if mode == "ssa_int8" else 2.0)
+    )
     est_kv_bytes = int(num_layers * ctx_len * bytes_per_kv_tok)
     scratch_bytes = 4 * (1024**3)
     if gpu_vram_bytes <= 0 or (model_params_bytes + est_kv_bytes + scratch_bytes) <= int(0.90 * gpu_vram_bytes):
@@ -532,6 +534,7 @@ def _score_task_output(task: str, decoded: str, target: Any) -> float:
 def _build_smoke_model(device: torch.device) -> tuple[nn.Module, Any]:
     from transformers import Qwen2Config, Qwen2ForCausalLM
 
+    torch.manual_seed(0)
     cfg = Qwen2Config(
         vocab_size=512,
         hidden_size=1024,
@@ -598,19 +601,19 @@ def _tier_trial_specs(args: argparse.Namespace) -> list[dict[str, Any]]:
         recall_flag = True
     else:
         tasks = [x.strip() for x in args.tasks.split(",") if x.strip()] if args.tasks else ["multi_niah", "ruler_vt", "ruler_cwe", "ruler_multihop_qa", "repo_qa"]
-        modes = [x.strip() for x in args.modes.split(",") if x.strip()] if args.modes else ["dense_fa2", "ssa_bf16", "ssa_fp8"]
-        mits = [x.strip() for x in args.mitigations.split(",") if x.strip()] if args.mitigations else ["none"]
-        sbs = [int(x.strip()) for x in args.superblock_sizes.split(",") if x.strip()] if args.superblock_sizes else [4096]
+        modes = [x.strip() for x in args.modes.split(",") if x.strip()] if args.modes else ["dense_fa2", "ssa_bf16", "ssa_int8"]
+        mits = [x.strip() for x in args.mitigations.split(",") if x.strip()] if args.mitigations else ["hybrid_center"]
+        sbs = [int(x.strip()) for x in args.superblock_sizes.split(",") if x.strip()] if args.superblock_sizes else [1024]
         recall_flag = bool(args.log_router_recall)
 
     specs: list[dict[str, Any]] = []
     for ctx in ctx_lens:
-        for task in tasks:
-            for mode in modes:
-                m_list = ["none"] if mode == "dense_fa2" else mits
-                sb_list = [sbs[0]] if mode == "dense_fa2" else sbs
-                for sb in sb_list:
-                    for mit in m_list:
+        for mode in modes:
+            m_list = ["none"] if mode == "dense_fa2" else mits
+            sb_list = [sbs[0]] if mode == "dense_fa2" else sbs
+            for sb in sb_list:
+                for mit in m_list:
+                    for task in tasks:
                         specs.append(
                             {
                                 "mode": mode,
@@ -664,7 +667,7 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--modes", type=str, default=None)
     parser.add_argument("--mitigations", type=str, default=None)
     parser.add_argument("--superblock-sizes", type=str, default=None)
-    parser.add_argument("--top-k-superblocks", type=int, default=16)
+    parser.add_argument("--top-k-superblocks", type=int, default=64)
     parser.add_argument("--kv-backend", type=str, default="auto", choices=["auto", "unified_zero_copy", "offload_lossless", "evict_sublinear"])
     parser.add_argument("--gpu-hot-blocks", type=int, default=None)
     parser.add_argument("--chunk-size", type=int, default=8192)
@@ -715,7 +718,7 @@ def main(argv: list[str] | None = None) -> None:
             enable_duo_attention=False,
             max_context_length=4096,
         )
-        chunk_size = min(args.chunk_size, 512)
+        chunk_size = min(args.chunk_size, 256)
         max_new_tokens = min(args.max_new_tokens, 6)
     elif args.tier == "tier2_14b_flagship":
         model_id = args.model or "Qwen/Qwen2.5-14B-Instruct-1M"
@@ -813,7 +816,11 @@ def main(argv: list[str] | None = None) -> None:
         ssa_cfg_run: SSAConfig | None = None
         if spec["mode"] != "dense_fa2":
             lam = 0.5 if spec["mitigation"] == "hybrid_center" and base_cfg.envelope_lambda == 1.0 else base_cfg.envelope_lambda
-            kv_dt = "bf16" if (spec["mode"] == "ssa_bf16" or device.type != "cuda") else "fp8"
+            kv_dt = (
+                "bf16"
+                if (spec["mode"] == "ssa_bf16" or device.type != "cuda")
+                else ("int8" if spec["mode"] == "ssa_int8" else "fp8")
+            )
             ssa_cfg_run = replace(
                 base_cfg,
                 kv_dtype=kv_dt,  # type: ignore[arg-type]
@@ -895,6 +902,21 @@ def main(argv: list[str] | None = None) -> None:
         append_trial_checkpoint(jsonl_path, record, gcs_uri=args.gcs_bucket)
         rows.append(record)
         completed_ids.add(trial_id)
+
+        done_n = len(rows)
+        tot_n = len(specs)
+        acc_s = f"{record['accuracy'] * 100:.0f}%" if record.get("status") == "ok" else str(record.get("status", "")).upper()
+        pre_s = f"{record.get('prefill_s', 0.0):.2f}s" if record.get("status") == "ok" else "-"
+        dec_s = f"{record.get('decode_ms_per_tok', 0.0):.1f}ms" if record.get("status") == "ok" else "-"
+        pk_s = f"{record.get('total_peak_alloc_gib', 0.0):.2f}GiB" if record.get("status") == "ok" else "-"
+        dec_txt = repr(str(record.get("decoded", ""))[:32]) if record.get("status") == "ok" else repr(str(record.get("error", ""))[:32])
+        print(
+            f"[{done_n}/{tot_n}] ctx={spec['ctx_len']:,} mode={spec['mode']} task={spec['task']} "
+            f"status={record.get('status')} acc={acc_s} prefill={pre_s} dec={dec_s} peak={pk_s} decoded={dec_txt}",
+            flush=True,
+        )
+        md_path.parent.mkdir(parents=True, exist_ok=True)
+        md_path.write_text(render_h100_markdown_report(rows) + "\n", encoding="utf-8")
 
         if is_smoke:
             del cached_model

@@ -35,7 +35,7 @@ class SSAConfig:
 
     # KV cache & 2025-2026 efficiency upgrades
     enable_duo_attention: bool = True
-    kv_dtype: Literal["bf16", "fp8", "int4"] = "fp8"
+    kv_dtype: Literal["bf16", "fp8", "int8", "int4"] = "fp8"
     kv_backend: Literal["auto", "unified_zero_copy", "offload_lossless", "evict_sublinear"] = "auto"
     gpu_hot_blocks_per_head: int = 512
     bf16_recent_blocks: int = 0
