@@ -403,20 +403,27 @@ def _run_single_trial_inference(
     assert last_logits is not None
 
     gen_toks = [last_logits.argmax(dim=-1, keepdim=True)]
+    eos_id = getattr(tokenizer, "eos_token_id", None)
     if device.type == "cuda":
         torch.cuda.synchronize(device)
     td0 = time.perf_counter()
-    steps = max(1, max_new_tokens - 1)
-    for _ in range(steps):
-        kw = {"input_ids": gen_toks[-1], cache_kw: cache, "use_cache": True}
-        if supports_logits_to_keep:
-            kw["logits_to_keep"] = 1
-        out = model(**kw)
-        gen_toks.append(out.logits[:, -1, :].argmax(dim=-1, keepdim=True))
+    max_steps = max(1, max_new_tokens - 1)
+    dec_steps = 0
+    if eos_id is None or int(gen_toks[-1].item()) != int(eos_id):
+        for _ in range(max_steps):
+            kw = {"input_ids": gen_toks[-1], cache_kw: cache, "use_cache": True}
+            if supports_logits_to_keep:
+                kw["logits_to_keep"] = 1
+            out = model(**kw)
+            nxt = out.logits[:, -1, :].argmax(dim=-1, keepdim=True)
+            gen_toks.append(nxt)
+            dec_steps += 1
+            if eos_id is not None and int(nxt.item()) == int(eos_id):
+                break
     if device.type == "cuda":
         torch.cuda.synchronize(device)
     dec_s = time.perf_counter() - td0
-    dec_ms = (dec_s / steps) * 1e3
+    dec_ms = (dec_s / max(1, dec_steps)) * 1e3
 
     if device.type == "cuda":
         peak_vram_mib = max(0, int(torch.cuda.max_memory_allocated(device)) - start_vram) / (1024**2)
@@ -450,31 +457,66 @@ def _run_single_trial_inference(
     }
 
 
+def _get_chat_template_affixes(tokenizer: Any) -> tuple[list[int], list[int], bool]:
+    """Extract `(prefix_ids, suffix_ids, applied)` when tokenizer provides a chat_template."""
+    if not getattr(tokenizer, "chat_template", None) or not hasattr(tokenizer, "apply_chat_template"):
+        return [], [], False
+    sentinel = "__OPEN_SSA_PROMPT_SENTINEL__"
+    rendered = tokenizer.apply_chat_template(
+        [{"role": "user", "content": sentinel}],
+        tokenize=False,
+        add_generation_prompt=True,
+    )
+    if not isinstance(rendered, str) or sentinel not in rendered:
+        return [], [], False
+    prefix_str, suffix_str = rendered.split(sentinel, 1)
+    prefix_ids = _encode(tokenizer, prefix_str) if prefix_str else []
+    suffix_ids = _encode(tokenizer, suffix_str) if suffix_str else []
+    return prefix_ids, suffix_ids, True
+
+
 def _build_task_prompt(
     task: str,
     tokenizer: Any,
     ctx_len: int,
     seed: int,
     repo_root: Path,
-) -> tuple[torch.Tensor, Any, list[int] | None]:
+) -> tuple[torch.Tensor, Any, list[int] | None, bool]:
+    prefix_ids, suffix_ids, chat_applied = _get_chat_template_affixes(tokenizer)
+    inner_len = max(64, ctx_len - len(prefix_ids) - len(suffix_ids))
+
     if task == "multi_niah":
-        ids, tgt, needle_pos = build_multi_needle_prompt(tokenizer, ctx_len, num_needles=4, seed=seed)
-        return ids, tgt, needle_pos
-    if task == "ruler_vt":
-        ids, tgt = build_variable_tracking_prompt(tokenizer, ctx_len, num_hops=4, num_distractors=3, seed=seed)
-        return ids, tgt, None
-    if task == "ruler_cwe":
+        ids, tgt, needle_pos = build_multi_needle_prompt(tokenizer, inner_len, num_needles=4, seed=seed)
+    elif task == "ruler_vt":
+        ids, tgt = build_variable_tracking_prompt(tokenizer, inner_len, num_hops=4, num_distractors=3, seed=seed)
+        needle_pos = None
+    elif task == "ruler_cwe":
         ids, tgt = build_common_words_prompt(
-            tokenizer, ctx_len, num_common=3, common_freq=25, max_distractor_freq=2, seed=seed
+            tokenizer, inner_len, num_common=3, common_freq=25, max_distractor_freq=2, seed=seed
         )
-        return ids, tgt, None
-    if task == "ruler_multihop_qa":
-        ids, tgt = build_multihop_qa_prompt(tokenizer, ctx_len, num_distractors=3, seed=seed)
-        return ids, tgt, None
-    if task == "repo_qa":
-        ids, tgt = build_codebase_qa_prompt(tokenizer, repo_root, ctx_len, seed=seed)
-        return ids, tgt, None
-    raise ValueError(f"Unknown task: {task}")
+        needle_pos = None
+    elif task == "ruler_multihop_qa":
+        ids, tgt = build_multihop_qa_prompt(tokenizer, inner_len, num_distractors=3, seed=seed)
+        needle_pos = None
+    elif task == "repo_qa":
+        ids, tgt = build_codebase_qa_prompt(tokenizer, repo_root, inner_len, seed=seed)
+        needle_pos = None
+    else:
+        raise ValueError(f"Unknown task: {task}")
+
+    if chat_applied:
+        parts: list[torch.Tensor] = []
+        if prefix_ids:
+            parts.append(torch.tensor([prefix_ids], dtype=torch.long))
+        parts.append(ids)
+        if suffix_ids:
+            parts.append(torch.tensor([suffix_ids], dtype=torch.long))
+        ids = torch.cat(parts, dim=1)
+        if needle_pos is not None:
+            shift = len(prefix_ids)
+            needle_pos = [p + shift for p in needle_pos]
+
+    return ids, tgt, needle_pos, chat_applied
 
 
 def _score_task_output(task: str, decoded: str, target: Any) -> float:
@@ -525,6 +567,22 @@ def _tier_trial_specs(args: argparse.Namespace) -> list[dict[str, Any]]:
             {"mode": "ssa_fp8", "ctx_len": 1024, "task": "multi_niah", "mitigation": "pair_norm", "sb_size": 256, "k0": 4, "kv_backend": "unified_zero_copy", "hot_blks": None, "recall": True},
             {"mode": "ssa_fp8", "ctx_len": 1024, "task": "multi_niah", "mitigation": "hybrid_center", "sb_size": 256, "k0": 4, "kv_backend": "unified_zero_copy", "hot_blks": None, "recall": True},
             {"mode": "ssa_fp8", "ctx_len": 1536, "task": "multi_niah", "mitigation": "none", "sb_size": 256, "k0": 4, "kv_backend": "offload_lossless", "hot_blks": 36, "recall": True},
+        ]
+
+    if args.tier == "tier1_7b_sanity":
+        return [
+            {"mode": "dense_fa2", "ctx_len": 32_768, "task": "multi_niah", "mitigation": "none", "sb_size": 4096, "k0": 32, "kv_backend": "auto", "hot_blks": None, "recall": False},
+            {"mode": "dense_fa2", "ctx_len": 32_768, "task": "ruler_vt", "mitigation": "none", "sb_size": 4096, "k0": 32, "kv_backend": "auto", "hot_blks": None, "recall": False},
+            {"mode": "ssa_fp8", "ctx_len": 32_768, "task": "multi_niah", "mitigation": "hybrid_center", "sb_size": 4096, "k0": 32, "kv_backend": "auto", "hot_blks": None, "recall": True},
+            {"mode": "ssa_fp8", "ctx_len": 32_768, "task": "ruler_vt", "mitigation": "hybrid_center", "sb_size": 4096, "k0": 32, "kv_backend": "auto", "hot_blks": None, "recall": False},
+            {"mode": "ssa_fp8", "ctx_len": 262_144, "task": "multi_niah", "mitigation": "hybrid_center", "sb_size": 4096, "k0": 32, "kv_backend": "auto", "hot_blks": None, "recall": True},
+            {"mode": "ssa_fp8", "ctx_len": 262_144, "task": "ruler_vt", "mitigation": "hybrid_center", "sb_size": 4096, "k0": 32, "kv_backend": "auto", "hot_blks": None, "recall": False},
+            {"mode": "ssa_fp8", "ctx_len": 524_288, "task": "multi_niah", "mitigation": "hybrid_center", "sb_size": 4096, "k0": 32, "kv_backend": "auto", "hot_blks": None, "recall": True},
+            {"mode": "ssa_fp8", "ctx_len": 1_048_576, "task": "multi_niah", "mitigation": "hybrid_center", "sb_size": 4096, "k0": 32, "kv_backend": "auto", "hot_blks": None, "recall": True},
+            {"mode": "ssa_fp8", "ctx_len": 524_288, "task": "multi_niah", "mitigation": "hybrid_center", "sb_size": 1024, "k0": 64, "kv_backend": "auto", "hot_blks": None, "recall": True},
+            {"mode": "ssa_fp8", "ctx_len": 524_288, "task": "ruler_vt", "mitigation": "hybrid_center", "sb_size": 1024, "k0": 64, "kv_backend": "auto", "hot_blks": None, "recall": False},
+            {"mode": "ssa_fp8", "ctx_len": 1_048_576, "task": "multi_niah", "mitigation": "hybrid_center", "sb_size": 1024, "k0": 64, "kv_backend": "auto", "hot_blks": None, "recall": True},
+            {"mode": "ssa_fp8", "ctx_len": 1_048_576, "task": "ruler_vt", "mitigation": "hybrid_center", "sb_size": 1024, "k0": 64, "kv_backend": "auto", "hot_blks": None, "recall": False},
         ]
 
     ctx_lens = (
@@ -597,7 +655,7 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         "--tier",
         type=str,
         default="tier1_7b_recall",
-        choices=["smoke", "tier1_7b_recall", "tier1_7b_full", "tier2_14b_flagship"],
+        choices=["smoke", "tier1_7b_recall", "tier1_7b_sanity", "tier1_7b_full", "tier2_14b_flagship"],
     )
     parser.add_argument("--model", type=str, default=None)
     parser.add_argument("--config", type=str, default=None)
@@ -610,7 +668,7 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--kv-backend", type=str, default="auto", choices=["auto", "unified_zero_copy", "offload_lossless", "evict_sublinear"])
     parser.add_argument("--gpu-hot-blocks", type=int, default=None)
     parser.add_argument("--chunk-size", type=int, default=8192)
-    parser.add_argument("--max-new-tokens", type=int, default=16)
+    parser.add_argument("--max-new-tokens", type=int, default=32)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--log-router-recall", action="store_true")
     parser.add_argument("--output-jsonl", type=str, default="docs/results/h100_eval.jsonl")
@@ -689,6 +747,8 @@ def main(argv: list[str] | None = None) -> None:
     cached_model: nn.Module | None = None
     cached_mode: str | None = None
     cached_attn_impl: str = ""
+    orig_rotary_emb: Any = None
+    orig_cfg_max_pos: int | None = None
 
     if not is_smoke:
         from transformers import AutoTokenizer
@@ -712,6 +772,9 @@ def main(argv: list[str] | None = None) -> None:
             cached_model, tokenizer = _build_smoke_model(device)
             cached_attn_impl = "sdpa" if spec["mode"] == "dense_fa2" else "ssa_triton"
             cached_mode = spec["mode"]
+            backbone0, text_cfg0 = _resolve_text_backbone_and_config(cached_model)
+            orig_rotary_emb = getattr(backbone0, "rotary_emb", None)
+            orig_cfg_max_pos = getattr(text_cfg0, "max_position_embeddings", None)
         elif cached_model is None or cached_mode != spec["mode"]:
             del cached_model
             gc.collect()
@@ -719,9 +782,16 @@ def main(argv: list[str] | None = None) -> None:
                 torch.cuda.empty_cache()
             cached_model, cached_attn_impl = _load_fresh_hf_model(model_id, spec["mode"], device, dtype)
             cached_mode = spec["mode"]
+            backbone0, text_cfg0 = _resolve_text_backbone_and_config(cached_model)
+            orig_rotary_emb = getattr(backbone0, "rotary_emb", None)
+            orig_cfg_max_pos = getattr(text_cfg0, "max_position_embeddings", None)
 
         assert cached_model is not None and tokenizer is not None
-        _, text_cfg = _resolve_text_backbone_and_config(cached_model)
+        backbone, text_cfg = _resolve_text_backbone_and_config(cached_model)
+        if orig_rotary_emb is not None and hasattr(backbone, "rotary_emb"):
+            backbone.rotary_emb = orig_rotary_emb
+        if orig_cfg_max_pos is not None and text_cfg is not None:
+            text_cfg.max_position_embeddings = orig_cfg_max_pos
         orig_max_pos = get_effective_orig_max_position_embeddings(text_cfg)
         need_yarn = int(spec["ctx_len"]) > orig_max_pos
         yarn_applied = apply_yarn_to_hf_model(cached_model, max_context_length=int(spec["ctx_len"]) + 64) if need_yarn else False
@@ -755,7 +825,7 @@ def main(argv: list[str] | None = None) -> None:
             )
             patch_hf_model_with_ssa(cached_model, ssa_cfg_run, apply_yarn=False)
 
-        prompt_ids, target, needle_pos = _build_task_prompt(
+        prompt_ids, target, needle_pos, chat_applied = _build_task_prompt(
             spec["task"], tokenizer, int(spec["ctx_len"]), args.seed, repo_root
         )
 
@@ -776,10 +846,12 @@ def main(argv: list[str] | None = None) -> None:
             "k_max": ssa_cfg_run.k_max if ssa_cfg_run else 0,
             "envelope_lambda": ssa_cfg_run.envelope_lambda if ssa_cfg_run else 0.0,
             "yarn_applied": bool(yarn_applied),
+            "chat_template_applied": bool(chat_applied),
             "orig_max_pos": int(orig_max_pos),
             "task": spec["task"],
             "context_length": int(spec["ctx_len"]),
             "actual_tokens": int(prompt_ids.shape[1]),
+            "target": str(target)[:120],
             "seed": int(args.seed),
         }
 
@@ -798,6 +870,7 @@ def main(argv: list[str] | None = None) -> None:
             acc = _score_task_output(spec["task"], decoded, target)
             record.update(stats)
             record["accuracy"] = float(acc)
+            record["decoded"] = decoded[:120]
             record["status"] = "ok"
 
             if spec["recall"] and ssa_cfg_run is not None:

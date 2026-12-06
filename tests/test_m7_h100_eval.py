@@ -414,3 +414,27 @@ def test_h100_suite_smoke_and_sigterm_resume(tmp_path: Path) -> None:
     # Ensure cpu_offload rows are strictly separated from Table 1
     t1_section = md_text.split("Table 2 — Beyond-VRAM CPU-Offload")[0]
     assert "offload_lossless" not in t1_section
+    assert all("decoded" in r and "target" in r and "chat_template_applied" in r for r in rows_all)
+
+
+def test_chat_template_wrapping_shifts_needle_positions(tmp_path: Path) -> None:
+    """Verify chat_template wrapping shifts needle_token_positions cleanly and preserves target length."""
+    from evals.eval_h100_suite import _build_task_prompt
+
+    class _ChatTok:
+        chat_template = "mock"
+
+        def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=True):
+            assert tokenize is False and add_generation_prompt is True
+            return "<|user|>\n" + msgs[0]["content"] + "<|end|>\n<|assistant|>\n"
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            return [((ord(c) * 17 + i) % 400) + 10 for i, c in enumerate(text)]
+
+    tok = _ChatTok()
+    ids, tgt, needle_pos, chat_applied = _build_task_prompt("multi_niah", tok, 512, seed=7, repo_root=tmp_path)
+    assert chat_applied is True
+    assert needle_pos is not None and len(needle_pos) > 0
+    prefix_len = len(tok.encode("<|user|>\n"))
+    assert all(p >= prefix_len for p in needle_pos)
+    assert ids.shape[1] <= 520 and ids.shape[1] >= 480
