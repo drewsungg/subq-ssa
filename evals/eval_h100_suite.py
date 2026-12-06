@@ -15,6 +15,7 @@ import signal
 import subprocess
 import sys
 import time
+import traceback
 from typing import Any
 
 import torch
@@ -446,6 +447,7 @@ def _run_single_trial_inference(
     gc.collect()
     if device.type == "cuda":
         torch.cuda.empty_cache()
+    getattr(torch._C, "_host_emptyCache", lambda: None)()
 
     return decoded, {
         "prefill_s": float(prefill_s),
@@ -893,11 +895,15 @@ def main(argv: list[str] | None = None) -> None:
                 )
                 record["router_recall"] = recall_res
         except torch.cuda.OutOfMemoryError as exc:
+            err_msg = str(exc)[:240]
+            traceback.clear_frames(exc.__traceback__)
+            del exc
             gc.collect()
             if device.type == "cuda":
                 torch.cuda.empty_cache()
+            getattr(torch._C, "_host_emptyCache", lambda: None)()
             record["status"] = "oom"
-            record["error"] = str(exc)[:240]
+            record["error"] = err_msg
 
         append_trial_checkpoint(jsonl_path, record, gcs_uri=args.gcs_bucket)
         rows.append(record)

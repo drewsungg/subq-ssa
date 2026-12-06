@@ -227,7 +227,7 @@ class SSAAttention(nn.Module):
                 if self.ssa_config.router_type == "hybrid_cmp"
                 else None
             )
-            need_scores = self.store_router_output or (not ssa_cache._is_direct_ret_map)
+            need_scores = self.store_router_output
 
             rout = self.router.route_from_envelopes(
                 q,

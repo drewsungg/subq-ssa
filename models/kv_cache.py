@@ -340,6 +340,15 @@ class SSAKVCache:
             if self._is_direct_ret_map
             else {(r, b): set() for r in range(self.num_ret_heads) for b in range(self.batch_size)}
         )
+        self._resident_mask: torch.Tensor | None = (
+            None
+            if self._is_direct_ret_map
+            else torch.zeros(
+                (r_alloc, self.batch_size, self.max_blks),
+                device=self.device,
+                dtype=torch.bool,
+            )
+        )
         self._seq_lens = [0] * self.num_layers
 
         # Tier 3: Cold store on pinned CPU RAM (offload_lossless only)
@@ -353,6 +362,14 @@ class SSAKVCache:
         self.cpu_block_table: torch.Tensor | None = None
         self._cpu_capacity = 0
         self._cpu_used = 0
+        self._h2d_cap = 0
+        self._h2d_k_buf: torch.Tensor | None = None
+        self._h2d_v_buf: torch.Tensor | None = None
+        self._h2d_ks_buf: torch.Tensor | None = None
+        self._h2d_vs_buf: torch.Tensor | None = None
+        self._h2d_kz_buf: torch.Tensor | None = None
+        self._h2d_vz_buf: torch.Tensor | None = None
+        self._h2d_event: torch.cuda.Event | None = None
         if self.backend == "offload_lossless" and self.num_ret_heads > 0:
             self.cpu_block_table = torch.full(
                 (self.num_ret_heads, self.batch_size, self.max_blks),
@@ -368,22 +385,36 @@ class SSAKVCache:
     def num_blocks(self, layer_idx: int) -> int:
         return math.ceil(self._seq_lens[layer_idx] / self.block_size)
 
+    def _alloc_cpu_tensor(self, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+        if self.pin_cpu_memory:
+            try:
+                return torch.empty(shape, dtype=dtype, device="cpu", pin_memory=True)
+            except RuntimeError:
+                pass
+        return torch.empty(shape, dtype=dtype, device="cpu")
+
     def _ensure_cpu_capacity(self, needed: int) -> None:
         if needed <= self._cpu_capacity:
             return
-        new_cap = max(64, self._cpu_capacity * 2, needed + 32)
+        if self.copy_stream is not None:
+            self.copy_stream.synchronize()
+        max_total_slots = max(1, self.num_ret_heads * self.batch_size * self.max_blks)
+        if self._cpu_capacity == 0:
+            init_per_head = max(64, (self.max_blks - self.c_ret) + min(self.c_ret, 512))
+            new_cap = min(
+                max_total_slots,
+                max(needed, self.num_ret_heads * self.batch_size * init_per_head),
+            )
+        else:
+            new_cap = min(max_total_slots, max(needed + 64, int(self._cpu_capacity * 1.25)))
         pool_dtype = (
             torch.float8_e4m3fn
             if self.is_fp8
             else (torch.int8 if self.is_int8 else torch.bfloat16)
         )
 
-        def _alloc_cpu(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
-            t = torch.empty(shape, dtype=dtype, device="cpu")
-            return t.pin_memory() if self.pin_cpu_memory else t
-
-        new_k = _alloc_cpu((new_cap, self.block_size, self.head_dim), pool_dtype)
-        new_v = _alloc_cpu((new_cap, self.block_size, self.head_dim), pool_dtype)
+        new_k = self._alloc_cpu_tensor((new_cap, self.block_size, self.head_dim), pool_dtype)
+        new_v = self._alloc_cpu_tensor((new_cap, self.block_size, self.head_dim), pool_dtype)
         if self.cpu_k_pool is not None and self._cpu_used > 0:
             new_k[: self._cpu_used].copy_(self.cpu_k_pool[: self._cpu_used])
             new_v[: self._cpu_used].copy_(self.cpu_v_pool[: self._cpu_used])  # type: ignore[index]
@@ -392,8 +423,8 @@ class SSAKVCache:
 
         if self.is_quantized:
             scale_dt = torch.float32 if self.is_int8 else torch.bfloat16
-            new_ks = _alloc_cpu((new_cap, self.head_dim), scale_dt)
-            new_vs = _alloc_cpu((new_cap, self.block_size), scale_dt)
+            new_ks = self._alloc_cpu_tensor((new_cap, self.head_dim), scale_dt)
+            new_vs = self._alloc_cpu_tensor((new_cap, self.block_size), scale_dt)
             if self.cpu_k_scales is not None and self._cpu_used > 0:
                 new_ks[: self._cpu_used].copy_(self.cpu_k_scales[: self._cpu_used])
                 new_vs[: self._cpu_used].copy_(self.cpu_v_scales[: self._cpu_used])  # type: ignore[index]
@@ -401,14 +432,34 @@ class SSAKVCache:
             self.cpu_v_scales = new_vs
 
         if self.is_int8:
-            new_kz = _alloc_cpu((new_cap, self.head_dim), torch.float32)
-            new_vz = _alloc_cpu((new_cap, self.block_size), torch.float32)
+            new_kz = self._alloc_cpu_tensor((new_cap, self.head_dim), torch.float32)
+            new_vz = self._alloc_cpu_tensor((new_cap, self.block_size), torch.float32)
             if self.cpu_k_zeros is not None and self._cpu_used > 0:
                 new_kz[: self._cpu_used].copy_(self.cpu_k_zeros[: self._cpu_used])
                 new_vz[: self._cpu_used].copy_(self.cpu_v_zeros[: self._cpu_used])  # type: ignore[index]
             self.cpu_k_zeros = new_kz
             self.cpu_v_zeros = new_vz
         self._cpu_capacity = new_cap
+
+    def _ensure_h2d_staging(self, n_rel: int) -> None:
+        if n_rel <= self._h2d_cap:
+            return
+        cap = max(n_rel, min(max(1, self.c_ret), max(256, n_rel)))
+        pool_dtype = (
+            torch.float8_e4m3fn
+            if self.is_fp8
+            else (torch.int8 if self.is_int8 else torch.bfloat16)
+        )
+        self._h2d_k_buf = self._alloc_cpu_tensor((cap, self.block_size, self.head_dim), pool_dtype)
+        self._h2d_v_buf = self._alloc_cpu_tensor((cap, self.block_size, self.head_dim), pool_dtype)
+        if self.is_quantized:
+            scale_dt = torch.float32 if self.is_int8 else torch.bfloat16
+            self._h2d_ks_buf = self._alloc_cpu_tensor((cap, self.head_dim), scale_dt)
+            self._h2d_vs_buf = self._alloc_cpu_tensor((cap, self.block_size), scale_dt)
+        if self.is_int8:
+            self._h2d_kz_buf = self._alloc_cpu_tensor((cap, self.head_dim), torch.float32)
+            self._h2d_vz_buf = self._alloc_cpu_tensor((cap, self.block_size), torch.float32)
+        self._h2d_cap = cap
 
     def _pinned_blocks(self, cur_num_blocks: int) -> set[int]:
         if cur_num_blocks <= 0:
@@ -440,6 +491,8 @@ class SSAKVCache:
         ev_blk = candidates[min_pos]
         ev_slot = int(self.gpu_block_table[ret_id, b_idx, ev_blk].item())
         res_set.remove(ev_blk)
+        if self._resident_mask is not None:
+            self._resident_mask[ret_id, b_idx, ev_blk] = False
 
         if self.backend == "offload_lossless":
             assert self.cpu_block_table is not None
@@ -531,8 +584,160 @@ class SSAKVCache:
         if self._host_block_table is not None:
             self._host_block_table[ret_id, b_idx, blk_idx] = slot
         self._resident_blocks[(ret_id, b_idx)].add(blk_idx)
+        if self._resident_mask is not None:
+            self._resident_mask[ret_id, b_idx, blk_idx] = True
         self.stats["allocs"] += 1
         return slot
+
+    def _alloc_ret_slots_batch(
+        self,
+        l_idx: int,
+        b_idx: int,
+        h_idx: int,
+        ret_id: int,
+        blk_ids: list[int],
+        protected_ranges: tuple[int, int, int],
+        extra_protected: torch.Tensor | None = None,
+    ) -> tuple[list[int], bool]:
+        """Allocate/evict GPU slots in batch for one retrieval head; returns `(slots, did_offload_async)`."""
+        slots_out: list[int] = [-1] * len(blk_ids)
+        missing_pos: list[int] = []
+        missing_blks: list[int] = []
+        tbl = self._host_block_table if self._host_block_table is not None else self.gpu_block_table
+        for pos, blk_idx in enumerate(blk_ids):
+            existing = int(tbl[ret_id, b_idx, blk_idx].item())
+            if existing >= 0:
+                slots_out[pos] = existing
+            else:
+                missing_pos.append(pos)
+                missing_blks.append(blk_idx)
+
+        if not missing_blks:
+            return slots_out, False
+
+        free_list = self._free_slots[l_idx][b_idx][h_idx]
+        take_free = min(len(missing_blks), len(free_list))
+        alloc_slots = [free_list.pop() for _ in range(take_free)]
+        need_evict = len(missing_blks) - take_free
+        did_offload_async = False
+
+        if need_evict > 0:
+            assert self._resident_mask is not None
+            sink_end, win_start, win_end = protected_ranges
+            cand_mask = self._resident_mask[ret_id, b_idx].clone()
+            if sink_end > 0:
+                cand_mask[:sink_end] = False
+            if win_end > win_start:
+                cand_mask[win_start:win_end] = False
+            if extra_protected is not None and extra_protected.numel() > 0:
+                cand_mask[extra_protected] = False
+
+            if need_evict > self.max_blks:
+                raise RuntimeError(
+                    f"No evictable blocks for (layer={l_idx}, b={b_idx}, h_kv={h_idx}); "
+                    f"increase gpu_hot_blocks_per_head (c_ret={self.c_ret})."
+                )
+            cand_util = torch.where(cand_mask, self.block_utility[ret_id, b_idx], float("inf"))
+            ev_vals, ev_blks_gpu = torch.topk(cand_util, k=need_evict, largest=False)
+            if not bool(torch.isfinite(ev_vals[-1]).item()):
+                raise RuntimeError(
+                    f"No evictable blocks for (layer={l_idx}, b={b_idx}, h_kv={h_idx}); "
+                    f"increase gpu_hot_blocks_per_head (c_ret={self.c_ret})."
+                )
+
+            ev_slots_gpu = self.gpu_block_table[ret_id, b_idx, ev_blks_gpu].long()
+            ev_blks_cpu = ev_blks_gpu.cpu()
+            ev_blks_list = ev_blks_cpu.tolist()
+            ev_slots_list = ev_slots_gpu.tolist()
+
+            if self.backend == "offload_lossless":
+                assert self.cpu_block_table is not None
+                need_offload = self.cpu_block_table[ret_id, b_idx, ev_blks_cpu] < 0
+                if bool(need_offload.any().item()):
+                    off_blks_cpu = ev_blks_cpu[need_offload]
+                    off_slots_gpu = ev_slots_gpu[need_offload.to(self.device)]
+                    n_off = int(off_blks_cpu.numel())
+                    cpu_start = self._cpu_used
+                    cpu_end = cpu_start + n_off
+                    self._ensure_cpu_capacity(cpu_end)
+                    self._cpu_used = cpu_end
+                    assert self.cpu_k_pool is not None and self.cpu_v_pool is not None
+
+                    k_g = self.k_pool[off_slots_gpu]
+                    v_g = self.v_pool[off_slots_gpu]
+                    ks_g = self.k_scales[off_slots_gpu] if self.is_quantized and self.k_scales is not None else None
+                    vs_g = self.v_scales[off_slots_gpu] if self.is_quantized and self.v_scales is not None else None
+                    kz_g = self.k_zeros[off_slots_gpu] if self.is_int8 and self.k_zeros is not None else None
+                    vz_g = self.v_zeros[off_slots_gpu] if self.is_int8 and self.v_zeros is not None else None
+
+                    if self.copy_stream is not None:
+                        self.copy_stream.wait_stream(torch.cuda.current_stream(self.device))
+                        with torch.cuda.stream(self.copy_stream):
+                            k_g.record_stream(self.copy_stream)
+                            v_g.record_stream(self.copy_stream)
+                            self.cpu_k_pool[cpu_start:cpu_end].copy_(k_g, non_blocking=True)
+                            self.cpu_v_pool[cpu_start:cpu_end].copy_(v_g, non_blocking=True)
+                            if self.is_quantized:
+                                assert ks_g is not None and vs_g is not None
+                                assert self.cpu_k_scales is not None and self.cpu_v_scales is not None
+                                ks_g.record_stream(self.copy_stream)
+                                vs_g.record_stream(self.copy_stream)
+                                self.cpu_k_scales[cpu_start:cpu_end].copy_(ks_g, non_blocking=True)
+                                self.cpu_v_scales[cpu_start:cpu_end].copy_(vs_g, non_blocking=True)
+                            if self.is_int8:
+                                assert kz_g is not None and vz_g is not None
+                                assert self.cpu_k_zeros is not None and self.cpu_v_zeros is not None
+                                kz_g.record_stream(self.copy_stream)
+                                vz_g.record_stream(self.copy_stream)
+                                self.cpu_k_zeros[cpu_start:cpu_end].copy_(kz_g, non_blocking=True)
+                                self.cpu_v_zeros[cpu_start:cpu_end].copy_(vz_g, non_blocking=True)
+                        did_offload_async = True
+                    else:
+                        self.cpu_k_pool[cpu_start:cpu_end].copy_(k_g)
+                        self.cpu_v_pool[cpu_start:cpu_end].copy_(v_g)
+                        if self.is_quantized:
+                            assert ks_g is not None and vs_g is not None
+                            assert self.cpu_k_scales is not None and self.cpu_v_scales is not None
+                            self.cpu_k_scales[cpu_start:cpu_end].copy_(ks_g)
+                            self.cpu_v_scales[cpu_start:cpu_end].copy_(vs_g)
+                        if self.is_int8:
+                            assert kz_g is not None and vz_g is not None
+                            assert self.cpu_k_zeros is not None and self.cpu_v_zeros is not None
+                            self.cpu_k_zeros[cpu_start:cpu_end].copy_(kz_g)
+                            self.cpu_v_zeros[cpu_start:cpu_end].copy_(vz_g)
+
+                    self.cpu_block_table[ret_id, b_idx, off_blks_cpu] = torch.arange(
+                        cpu_start, cpu_end, dtype=torch.int32
+                    )
+                    self.stats["offloads"] += n_off
+
+                self.gpu_block_table[ret_id, b_idx, ev_blks_gpu] = -1
+                if self._host_block_table is not None:
+                    self._host_block_table[ret_id, b_idx, ev_blks_cpu] = -1
+            else:
+                self.gpu_block_table[ret_id, b_idx, ev_blks_gpu] = -2
+                if self._host_block_table is not None:
+                    self._host_block_table[ret_id, b_idx, ev_blks_cpu] = -2
+                self.stats["evictions"] += need_evict
+
+            self._resident_mask[ret_id, b_idx, ev_blks_gpu] = False
+            self._resident_blocks[(ret_id, b_idx)].difference_update(ev_blks_list)
+            alloc_slots.extend(ev_slots_list)
+
+        miss_blks_gpu = torch.tensor(missing_blks, device=self.device, dtype=torch.long)
+        alloc_slots_gpu = torch.tensor(alloc_slots, device=self.device, dtype=torch.int32)
+        self.gpu_block_table[ret_id, b_idx, miss_blks_gpu] = alloc_slots_gpu
+        if self._host_block_table is not None:
+            self._host_block_table[ret_id, b_idx, missing_blks] = torch.tensor(
+                alloc_slots, dtype=torch.int32
+            )
+        self._resident_mask[ret_id, b_idx, miss_blks_gpu] = True  # type: ignore[index]
+        self._resident_blocks[(ret_id, b_idx)].update(missing_blks)
+        self.stats["allocs"] += len(missing_blks)
+
+        for pos, slot in zip(missing_pos, alloc_slots):
+            slots_out[pos] = slot
+        return slots_out, did_offload_async
 
     def _quantize_and_store_blocks(
         self,
@@ -763,19 +968,30 @@ class SSAKVCache:
                 self.batch_size * self.h_kv * max(0, (last_blk + 1) - math.ceil(old_len / self.block_size))
             )
         else:
-            for b_idx in range(self.batch_size):
-                for h_idx in range(self.h_kv):
-                    ret_id = self._ret_head_map_list[layer_idx][h_idx]
-                    base = self._slot_base_list[layer_idx][b_idx][h_idx]
-                    for idx_pos, blk_idx in enumerate(touched_blks):
+            sink_end = min(self.config.n_sink_blocks, new_num_blks)
+            win_start = max(0, (new_num_blks - 1) - self.config.n_window_blocks)
+            protected_ranges = (sink_end, win_start, new_num_blks)
+            max_step = max(1, self.c_ret - self.config.n_sink_blocks - self.config.n_window_blocks - 2)
+            did_offload_async = False
+
+            for sub_start in range(0, m_touch, max_step):
+                sub_end = min(m_touch, sub_start + max_step)
+                sub_blks = touched_blks[sub_start:sub_end]
+                for b_idx in range(self.batch_size):
+                    for h_idx in range(self.h_kv):
+                        ret_id = self._ret_head_map_list[layer_idx][h_idx]
                         if ret_id >= 0:
-                            slot = self._alloc_ret_slot(
-                                layer_idx, b_idx, h_idx, ret_id, blk_idx, protected
+                            sub_slots, off_async = self._alloc_ret_slots_batch(
+                                layer_idx, b_idx, h_idx, ret_id, sub_blks, protected_ranges
                             )
+                            did_offload_async = did_offload_async or off_async
                         else:
-                            slot = base + (blk_idx % self.c_stream)
-                        self.k_pool[slot].copy_(q_k[b_idx, h_idx, idx_pos])
-                        self.v_pool[slot].copy_(q_v[b_idx, h_idx, idx_pos])
+                            base = self._slot_base_list[layer_idx][b_idx][h_idx]
+                            sub_slots = [base + (blk_idx % self.c_stream) for blk_idx in sub_blks]
+
+                        slot_t = torch.tensor(sub_slots, device=self.device, dtype=torch.long)
+                        self.k_pool[slot_t] = q_k[b_idx, h_idx, sub_start:sub_end]
+                        self.v_pool[slot_t] = q_v[b_idx, h_idx, sub_start:sub_end]
                         if self.is_quantized:
                             assert (
                                 self.k_scales is not None
@@ -783,8 +999,8 @@ class SSAKVCache:
                                 and q_ks is not None
                                 and q_vs is not None
                             )
-                            self.k_scales[slot].copy_(q_ks[b_idx, h_idx, idx_pos])
-                            self.v_scales[slot].copy_(q_vs[b_idx, h_idx, idx_pos])
+                            self.k_scales[slot_t] = q_ks[b_idx, h_idx, sub_start:sub_end]
+                            self.v_scales[slot_t] = q_vs[b_idx, h_idx, sub_start:sub_end]
                         if self.is_int8:
                             assert (
                                 self.k_zeros is not None
@@ -792,8 +1008,11 @@ class SSAKVCache:
                                 and q_kz is not None
                                 and q_vz is not None
                             )
-                            self.k_zeros[slot].copy_(q_kz[b_idx, h_idx, idx_pos])
-                            self.v_zeros[slot].copy_(q_vz[b_idx, h_idx, idx_pos])
+                            self.k_zeros[slot_t] = q_kz[b_idx, h_idx, sub_start:sub_end]
+                            self.v_zeros[slot_t] = q_vz[b_idx, h_idx, sub_start:sub_end]
+
+            if did_offload_async and self.copy_stream is not None:
+                self.copy_stream.synchronize()
 
         # Update Tier-2 2-level routing index & optional landmarks for Retrieval Heads
         last_valid = new_len - last_blk * self.block_size
@@ -942,6 +1161,14 @@ class SSAKVCache:
             r0, r1 = ret_range
             self.block_utility[r0:r1, :, :m_cur].mul_(self.utility_decay)
             self.block_utility[r0:r1, :, :m_cur].add_(block_scores.float().sum(dim=2).transpose(0, 1))
+            return
+        if ret_range is not None and block_scores is None:
+            r0, r1 = ret_range
+            self.block_utility[r0:r1, :, :m_cur].mul_(self.utility_decay)
+            flat_idx = logical_block_indices.transpose(0, 1).reshape(self.h_kv, self.batch_size, -1)
+            valid = (flat_idx >= 0) & (flat_idx < m_cur)
+            safe_idx = flat_idx.clamp(0, max(0, m_cur - 1)).long()
+            self.block_utility[r0:r1, :, :m_cur].scatter_add_(2, safe_idx, valid.to(torch.float32))
             return
         for h_idx in range(self.h_kv):
             ret_id = self._ret_head_map_list[layer_idx][h_idx]
@@ -1215,9 +1442,11 @@ class SSAKVCache:
             ).view_as(logical_block_indices)
             return torch.where(valid_mask & (mapped >= 0), mapped, -1).to(torch.int32)
 
-        pinned = self._pinned_blocks(m_cur)
+        sink_end = min(self.config.n_sink_blocks, m_cur)
+        win_start = max(0, (m_cur - 1) - self.config.n_window_blocks) if m_cur > 0 else 0
+        protected_ranges = (sink_end, win_start, m_cur)
         slots = torch.full_like(logical_block_indices, -1, dtype=torch.int32)
-        did_reload = False
+        did_offload_async = False
 
         for b_idx in range(self.batch_size):
             for h_idx in range(self.h_kv):
@@ -1243,88 +1472,90 @@ class SSAKVCache:
                 if self.backend == "offload_lossless":
                     miss_mask = valid_mask & (mapped == -1)
                     if miss_mask.any():
-                        missed_blks = req[miss_mask].unique().tolist()
-                        req_set = set(req[valid_mask].unique().tolist())
-                        protected = pinned | req_set
+                        req_unique = req[valid_mask].unique().long()
+                        missed_cpu = req[miss_mask].unique().cpu().long()
                         assert self.cpu_block_table is not None
                         assert self.cpu_k_pool is not None and self.cpu_v_pool is not None
 
-                        for m_blk in missed_blks:
-                            cpu_slot = int(self.cpu_block_table[ret_id, b_idx, m_blk].item())
-                            if cpu_slot < 0:
-                                continue
-                            gpu_slot = self._alloc_ret_slot(
-                                layer_idx, b_idx, h_idx, ret_id, m_blk, protected
-                            )
-                            if self.copy_stream is not None:
-                                self.copy_stream.wait_stream(
-                                    torch.cuda.current_stream(self.device)
-                                )
-                                with torch.cuda.stream(self.copy_stream):
-                                    self.k_pool[gpu_slot].copy_(
-                                        self.cpu_k_pool[cpu_slot], non_blocking=True
-                                    )
-                                    self.v_pool[gpu_slot].copy_(
-                                        self.cpu_v_pool[cpu_slot], non_blocking=True
-                                    )
-                                    if self.is_quantized:
-                                        assert (
-                                            self.k_scales is not None
-                                            and self.v_scales is not None
-                                            and self.cpu_k_scales is not None
-                                            and self.cpu_v_scales is not None
-                                        )
-                                        self.k_scales[gpu_slot].copy_(
-                                            self.cpu_k_scales[cpu_slot], non_blocking=True
-                                        )
-                                        self.v_scales[gpu_slot].copy_(
-                                            self.cpu_v_scales[cpu_slot], non_blocking=True
-                                        )
-                                    if self.is_int8:
-                                        assert (
-                                            self.k_zeros is not None
-                                            and self.v_zeros is not None
-                                            and self.cpu_k_zeros is not None
-                                            and self.cpu_v_zeros is not None
-                                        )
-                                        self.k_zeros[gpu_slot].copy_(
-                                            self.cpu_k_zeros[cpu_slot], non_blocking=True
-                                        )
-                                        self.v_zeros[gpu_slot].copy_(
-                                            self.cpu_v_zeros[cpu_slot], non_blocking=True
-                                        )
-                            else:
-                                self.k_pool[gpu_slot].copy_(self.cpu_k_pool[cpu_slot])
-                                self.v_pool[gpu_slot].copy_(self.cpu_v_pool[cpu_slot])
-                                if self.is_quantized:
-                                    assert (
-                                        self.k_scales is not None
-                                        and self.v_scales is not None
-                                        and self.cpu_k_scales is not None
-                                        and self.cpu_v_scales is not None
-                                    )
-                                    self.k_scales[gpu_slot].copy_(self.cpu_k_scales[cpu_slot])
-                                    self.v_scales[gpu_slot].copy_(self.cpu_v_scales[cpu_slot])
-                                if self.is_int8:
-                                    assert (
-                                        self.k_zeros is not None
-                                        and self.v_zeros is not None
-                                        and self.cpu_k_zeros is not None
-                                        and self.cpu_v_zeros is not None
-                                    )
-                                    self.k_zeros[gpu_slot].copy_(self.cpu_k_zeros[cpu_slot])
-                                    self.v_zeros[gpu_slot].copy_(self.cpu_v_zeros[cpu_slot])
-                            self.stats["reloads"] += 1
-                            did_reload = True
+                        cpu_slots = self.cpu_block_table[ret_id, b_idx, missed_cpu]
+                        valid_cpu = cpu_slots >= 0
+                        if bool(valid_cpu.any().item()):
+                            rel_blks = missed_cpu[valid_cpu].tolist()
+                            rel_cpu_slots = cpu_slots[valid_cpu].long()
+                            n_rel = int(rel_cpu_slots.numel())
 
-                        mapped = self.gpu_block_table[ret_id, b_idx, safe_req]
+                            gpu_slots_list, off_async = self._alloc_ret_slots_batch(
+                                layer_idx,
+                                b_idx,
+                                h_idx,
+                                ret_id,
+                                rel_blks,
+                                protected_ranges,
+                                extra_protected=req_unique,
+                            )
+                            did_offload_async = did_offload_async or off_async
+                            gpu_slots_t = torch.tensor(gpu_slots_list, device=self.device, dtype=torch.long)
+
+                            if self._h2d_event is not None:
+                                self._h2d_event.synchronize()
+                            self._ensure_h2d_staging(n_rel)
+                            assert self._h2d_k_buf is not None and self._h2d_v_buf is not None
+
+                            k_stage = self._h2d_k_buf[:n_rel]
+                            v_stage = self._h2d_v_buf[:n_rel]
+                            torch.index_select(self.cpu_k_pool, 0, rel_cpu_slots, out=k_stage)
+                            torch.index_select(self.cpu_v_pool, 0, rel_cpu_slots, out=v_stage)
+
+                            nb = self.pin_cpu_memory
+                            self.k_pool[gpu_slots_t] = k_stage.to(self.device, non_blocking=nb)
+                            self.v_pool[gpu_slots_t] = v_stage.to(self.device, non_blocking=nb)
+
+                            if self.is_quantized:
+                                assert (
+                                    self.k_scales is not None
+                                    and self.v_scales is not None
+                                    and self.cpu_k_scales is not None
+                                    and self.cpu_v_scales is not None
+                                    and self._h2d_ks_buf is not None
+                                    and self._h2d_vs_buf is not None
+                                )
+                                ks_stage = self._h2d_ks_buf[:n_rel]
+                                vs_stage = self._h2d_vs_buf[:n_rel]
+                                torch.index_select(self.cpu_k_scales, 0, rel_cpu_slots, out=ks_stage)
+                                torch.index_select(self.cpu_v_scales, 0, rel_cpu_slots, out=vs_stage)
+                                self.k_scales[gpu_slots_t] = ks_stage.to(self.device, non_blocking=nb)
+                                self.v_scales[gpu_slots_t] = vs_stage.to(self.device, non_blocking=nb)
+
+                            if self.is_int8:
+                                assert (
+                                    self.k_zeros is not None
+                                    and self.v_zeros is not None
+                                    and self.cpu_k_zeros is not None
+                                    and self.cpu_v_zeros is not None
+                                    and self._h2d_kz_buf is not None
+                                    and self._h2d_vz_buf is not None
+                                )
+                                kz_stage = self._h2d_kz_buf[:n_rel]
+                                vz_stage = self._h2d_vz_buf[:n_rel]
+                                torch.index_select(self.cpu_k_zeros, 0, rel_cpu_slots, out=kz_stage)
+                                torch.index_select(self.cpu_v_zeros, 0, rel_cpu_slots, out=vz_stage)
+                                self.k_zeros[gpu_slots_t] = kz_stage.to(self.device, non_blocking=nb)
+                                self.v_zeros[gpu_slots_t] = vz_stage.to(self.device, non_blocking=nb)
+
+                            if self.device.type == "cuda":
+                                if self._h2d_event is None:
+                                    self._h2d_event = torch.cuda.Event()
+                                self._h2d_event.record(torch.cuda.current_stream(self.device))
+
+                            self.stats["reloads"] += n_rel
+                            mapped = self.gpu_block_table[ret_id, b_idx, safe_req]
 
                 # Evicted-to-landmark (-2) and sentinels stay -1 for attention kernel
                 mapped = torch.where(valid_mask & (mapped >= 0), mapped, -1).to(torch.int32)
                 slots[b_idx, h_idx] = mapped
 
-        if did_reload and self.copy_stream is not None:
-            torch.cuda.current_stream(self.device).wait_stream(self.copy_stream)
+        if did_offload_async and self.copy_stream is not None:
+            self.copy_stream.synchronize()
 
         return slots
 
@@ -1404,6 +1635,44 @@ class SSAKVCache:
         cur_seq_len = self._seq_lens[layer_idx]
         if q_offset is None:
             q_offset = max(0, cur_seq_len - q.shape[1])
+
+        if (
+            self.backend == "offload_lossless"
+            and logical_block_indices.shape[2] > 1
+            and self.num_ret_heads > 0
+        ):
+            m_q = int(logical_block_indices.shape[2])
+            k_tot = int(logical_block_indices.shape[3])
+            free_budget = max(1, self.c_ret - self.config.n_sink_blocks - self.config.n_window_blocks - 4)
+            max_mq = max(1, free_budget // max(1, k_tot))
+            if m_q > max_mq:
+                qb = (1 if q.shape[1] == 1 else self.block_size) if q_block_size is None else q_block_size
+                n_q = int(q.shape[1])
+                out_chunks: list[torch.Tensor] = []
+                lse_chunks: list[torch.Tensor] = []
+                for m0 in range(0, m_q, max_mq):
+                    m1 = min(m_q, m0 + max_mq)
+                    t0 = m0 * qb
+                    t1 = min(n_q, m1 * qb)
+                    res = self.attend(
+                        layer_idx,
+                        q[:, t0:t1],
+                        logical_block_indices[:, :, m0:m1, :],
+                        q_offset=q_offset + t0,
+                        causal=causal,
+                        return_lse=return_lse,
+                        q_block_size=qb,
+                    )
+                    if return_lse:
+                        o_c, lse_c = res  # type: ignore[misc]
+                        out_chunks.append(o_c)
+                        lse_chunks.append(lse_c)
+                    else:
+                        out_chunks.append(res)  # type: ignore[arg-type]
+                o_all = torch.cat(out_chunks, dim=1)
+                if return_lse:
+                    return o_all, torch.cat(lse_chunks, dim=2)
+                return o_all
 
         if self.bf16_k_pool is not None:
             assert self.bf16_v_pool is not None

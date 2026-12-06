@@ -620,3 +620,90 @@ def test_high_lse_outlier_fp8_and_int8_parity(cuda_device: torch.device) -> None
             assert cos.mean().item() > 0.999
             assert cos.min().item() > 0.98
             assert (lse_i8 - lse_bf).abs().max().item() < 0.25
+
+
+def test_offload_lossless_int8_batched_subtiled_parity(cuda_device: torch.device) -> None:
+    """Verify batched offload_lossless INT8 + sub-tiled attend() parity and bounded CPU pool."""
+    bsz, seq_len, chunk_size, h_q, h_kv, d, blk_sz = 1, 8192, 2048, 8, 2, 128, 64
+    c_ret = 48  # 128 total blocks > c_ret=48 -> forces heavy offload & sub-tiled attend()
+    cfg_base = dict(
+        num_hidden_layers=1,
+        num_attention_heads=h_q,
+        num_key_value_heads=h_kv,
+        head_dim=d,
+        block_size=blk_sz,
+        superblock_size=256,
+        n_sink_blocks=1,
+        n_window_blocks=4,
+        k_min=8,
+        k_max=16,
+        router_type="envelope",
+        envelope_lambda=1.0,
+        fusion_mode="unified",
+        kv_dtype="int8",
+        bf16_recent_blocks=0,
+        enable_duo_attention=False,
+        max_context_length=seq_len + 64,
+    )
+    cfg_gpu = SSAConfig(**cfg_base, kv_backend="unified_zero_copy")  # type: ignore[arg-type]
+    cfg_off = SSAConfig(**cfg_base, kv_backend="offload_lossless", gpu_hot_blocks_per_head=c_ret)  # type: ignore[arg-type]
+
+    router = HierarchicalBlockRouter(cfg_gpu).to(device=cuda_device, dtype=torch.bfloat16)
+    cache_gpu = SSAKVCache(cfg_gpu, batch_size=bsz, device=cuda_device, max_seq_len=seq_len + 64)
+    cache_off = SSAKVCache(
+        cfg_off,
+        batch_size=bsz,
+        device=cuda_device,
+        max_seq_len=seq_len + 64,
+        gpu_hot_blocks_per_head=c_ret,
+    )
+
+    torch.manual_seed(7)
+    q = torch.randn(bsz, seq_len + 4, h_q, d, device=cuda_device, dtype=torch.bfloat16)
+    k = torch.randn(bsz, seq_len + 4, h_kv, d, device=cuda_device, dtype=torch.bfloat16)
+    v = torch.randn(bsz, seq_len + 4, h_kv, d, device=cuda_device, dtype=torch.bfloat16)
+    k[:, :, :, 0] += 120.0
+
+    with torch.no_grad():
+        outs_gpu: list[torch.Tensor] = []
+        outs_off: list[torch.Tensor] = []
+        for s in range(0, seq_len, chunk_size):
+            e = min(seq_len, s + chunk_size)
+            qc, kc, vc = q[:, s:e], k[:, s:e], v[:, s:e]
+            cache_gpu.append(0, kc, vc)
+            cache_off.append(0, kc, vc)
+            km, kx = cache_off.get_envelopes(0)
+            rout = router.route_from_envelopes(
+                qc, km, kx, seq_len_kv=e, q_offset=s, q_block_size=blk_sz, return_scores=False
+            )
+            cache_off.update_utility(0, rout.block_indices, None)
+            outs_gpu.append(cache_gpu.attend(0, qc, rout.block_indices, q_offset=s, q_block_size=blk_sz))
+            outs_off.append(cache_off.attend(0, qc, rout.block_indices, q_offset=s, q_block_size=blk_sz))
+
+        # Also exercise multi-step decode forcing reloads from CPU
+        for t in range(seq_len, seq_len + 4):
+            qt, kt, vt = q[:, t : t + 1], k[:, t : t + 1], v[:, t : t + 1]
+            cache_gpu.append(0, kt, vt)
+            cache_off.append(0, kt, vt)
+            km, kx = cache_off.get_envelopes(0)
+            rout = router.route_from_envelopes(
+                qt, km, kx, seq_len_kv=t + 1, q_offset=t, q_block_size=1, return_scores=False
+            )
+            # Explicitly force block 2 (likely offloaded) into selection to guarantee reload
+            blk_idx = rout.block_indices.clone()
+            blk_idx[:, :, :, 1] = 2
+            cache_off.update_utility(0, blk_idx, None)
+            outs_gpu.append(cache_gpu.attend(0, qt, blk_idx, q_offset=t, q_block_size=1))
+            outs_off.append(cache_off.attend(0, qt, blk_idx, q_offset=t, q_block_size=1))
+
+    o_gpu = torch.cat(outs_gpu, dim=1)
+    o_off = torch.cat(outs_off, dim=1)
+    assert torch.allclose(o_off, o_gpu, atol=1e-2, rtol=1e-2)
+    assert F.cosine_similarity(o_off.float().flatten(), o_gpu.float().flatten(), dim=0) > 0.9999
+    assert cache_off.stats["offloads"] > 0
+    assert cache_off.stats["reloads"] > 0
+    # Verify CPU pool stays bounded (<= max_blks * num_ret_heads slots)
+    max_cpu_pool_bytes = (
+        cache_off.num_ret_heads * bsz * cache_off.max_blks * (2 * blk_sz * d + 2 * 4 * (d + blk_sz))
+    )
+    assert cache_off.memory_stats()["cpu_cold_pool_bytes"] <= max_cpu_pool_bytes + 4096
