@@ -1,0 +1,83 @@
+## Table 1 — Pure-GPU Apples-to-Apples (`unified_zero_copy` vs. `dense_fa2`)
+
+| Model | Ctx | Task | Mode | Mitigation | Status | Acc | Prefill TTFT (s) | Prefill (tok/s) | Decode (ms/tok) | Peak VRAM (GiB) |
+| :--- | ---: | :--- | :--- | :--- | :---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen/Qwen2.5-7B-Instruct-1M | 32,768 | multi_niah | dense_fa2 | none | OK | 100.0% | 1.90 | 17281.4 | 40.27 | 17.10 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 32,768 | ruler_vt | dense_fa2 | none | OK | 100.0% | 1.47 | 22224.9 | 20.60 | 17.10 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 32,768 | ruler_cwe | dense_fa2 | none | OK | 66.7% | 1.25 | 22951.1 | 19.66 | 16.66 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 32,768 | ruler_multihop_qa | dense_fa2 | none | OK | 100.0% | 1.48 | 22116.9 | 20.25 | 17.10 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 32,768 | repo_qa | dense_fa2 | none | OK | 50.0% | 1.49 | 22052.1 | 19.45 | 17.10 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 32,768 | multi_niah | ssa_bf16 | hybrid_center | OK | 100.0% | 8.91 | 3679.1 | 78.13 | 17.39 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 32,768 | ruler_vt | ssa_bf16 | hybrid_center | OK | 100.0% | 1.12 | 29365.2 | 66.61 | 17.39 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 32,768 | ruler_cwe | ssa_bf16 | hybrid_center | OK | 66.7% | 1.70 | 16874.7 | 78.61 | 17.11 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 32,768 | ruler_multihop_qa | ssa_bf16 | hybrid_center | OK | 100.0% | 1.10 | 29872.4 | 65.73 | 17.39 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 32,768 | repo_qa | ssa_bf16 | hybrid_center | OK | 50.0% | 1.10 | 29701.4 | 67.52 | 17.39 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 32,768 | multi_niah | ssa_int8 | hybrid_center | OK | 100.0% | 6.99 | 4690.4 | 73.48 | 16.60 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 32,768 | ruler_vt | ssa_int8 | hybrid_center | OK | 100.0% | 1.45 | 22648.5 | 71.30 | 16.60 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 32,768 | ruler_cwe | ssa_int8 | hybrid_center | OK | 66.7% | 1.91 | 15032.2 | 93.16 | 16.41 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 32,768 | ruler_multihop_qa | ssa_int8 | hybrid_center | OK | 100.0% | 1.44 | 22775.1 | 71.32 | 16.60 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 32,768 | repo_qa | ssa_int8 | hybrid_center | OK | 50.0% | 1.44 | 22751.1 | 71.61 | 16.60 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 131,072 | multi_niah | dense_fa2 | none | OK | 100.0% | 13.31 | 9850.8 | 20.26 | 22.35 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 131,072 | ruler_vt | dense_fa2 | none | OK | 100.0% | 13.31 | 9849.0 | 20.24 | 22.35 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 131,072 | ruler_cwe | dense_fa2 | none | OK | 33.3% | 10.69 | 10731.5 | 19.75 | 21.48 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 131,072 | ruler_multihop_qa | dense_fa2 | none | OK | 100.0% | 13.32 | 9840.6 | 20.98 | 22.35 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 131,072 | repo_qa | dense_fa2 | none | OK | 50.0% | 13.40 | 9784.7 | 20.39 | 22.35 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 131,072 | multi_niah | ssa_bf16 | hybrid_center | OK | 100.0% | 4.54 | 28880.2 | 67.32 | 23.48 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 131,072 | ruler_vt | ssa_bf16 | hybrid_center | OK | 100.0% | 4.54 | 28861.1 | 67.64 | 23.48 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 131,072 | ruler_cwe | ssa_bf16 | hybrid_center | OK | 0.0% | 4.49 | 25534.3 | 66.25 | 22.47 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 131,072 | ruler_multihop_qa | ssa_bf16 | hybrid_center | OK | 100.0% | 4.55 | 28785.8 | 66.96 | 23.48 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 131,072 | repo_qa | ssa_bf16 | hybrid_center | OK | 50.0% | 4.54 | 28884.3 | 67.26 | 23.48 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 131,072 | multi_niah | ssa_int8 | hybrid_center | OK | 100.0% | 5.97 | 21971.0 | 70.44 | 20.31 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 131,072 | ruler_vt | ssa_int8 | hybrid_center | OK | 100.0% | 5.97 | 21958.7 | 69.99 | 20.31 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 131,072 | ruler_cwe | ssa_int8 | hybrid_center | OK | 0.0% | 5.89 | 19466.0 | 69.38 | 19.69 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 131,072 | ruler_multihop_qa | ssa_int8 | hybrid_center | OK | 100.0% | 5.97 | 21957.2 | 71.58 | 20.31 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 131,072 | repo_qa | ssa_int8 | hybrid_center | OK | 50.0% | 5.97 | 21951.9 | 71.38 | 20.31 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 262,144 | multi_niah | dense_fa2 | none | OK | 100.0% | 46.29 | 5662.6 | 25.63 | 29.35 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 262,144 | ruler_vt | dense_fa2 | none | OK | 100.0% | 46.29 | 5663.3 | 25.52 | 29.35 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 262,144 | ruler_cwe | dense_fa2 | none | OK | 66.7% | 36.26 | 6325.5 | 23.48 | 27.60 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 262,144 | ruler_multihop_qa | dense_fa2 | none | OK | 100.0% | 46.38 | 5652.4 | 25.56 | 29.35 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 262,144 | repo_qa | dense_fa2 | none | OK | 50.0% | 46.36 | 5654.9 | 25.55 | 29.35 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 262,144 | multi_niah | ssa_bf16 | hybrid_center | OK | 100.0% | 9.24 | 28355.3 | 110.35 | 31.60 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 262,144 | ruler_vt | ssa_bf16 | hybrid_center | OK | 100.0% | 9.24 | 28364.6 | 84.48 | 31.60 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 262,144 | ruler_cwe | ssa_bf16 | hybrid_center | OK | 0.0% | 8.13 | 28208.0 | 66.91 | 29.57 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 262,144 | ruler_multihop_qa | ssa_bf16 | hybrid_center | OK | 100.0% | 9.25 | 28354.4 | 83.89 | 31.60 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 262,144 | repo_qa | ssa_bf16 | hybrid_center | OK | 50.0% | 9.29 | 28213.9 | 84.95 | 31.60 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 262,144 | multi_niah | ssa_int8 | hybrid_center | OK | 100.0% | 12.13 | 21613.5 | 89.47 | 25.26 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 262,144 | ruler_vt | ssa_int8 | hybrid_center | OK | 100.0% | 12.13 | 21608.7 | 87.29 | 25.26 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 262,144 | ruler_cwe | ssa_int8 | hybrid_center | OK | 0.0% | 10.62 | 21589.0 | 68.53 | 24.02 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 262,144 | ruler_multihop_qa | ssa_int8 | hybrid_center | OK | 100.0% | 12.12 | 21626.7 | 90.61 | 25.25 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 262,144 | repo_qa | ssa_int8 | hybrid_center | OK | 50.0% | 12.14 | 21587.8 | 88.18 | 25.25 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 524,288 | multi_niah | dense_fa2 | none | OK | 100.0% | 171.49 | 3057.3 | 52.91 | 43.35 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 524,288 | ruler_vt | dense_fa2 | none | OK | 100.0% | 170.98 | 3066.4 | 40.94 | 43.35 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 524,288 | ruler_cwe | dense_fa2 | none | OK | 0.0% | 132.73 | 3456.4 | 37.28 | 39.85 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 524,288 | ruler_multihop_qa | dense_fa2 | none | OK | 0.0% | 171.03 | 3065.5 | 41.01 | 43.35 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 524,288 | repo_qa | dense_fa2 | none | OK | 50.0% | 171.45 | 3057.9 | 40.87 | 43.35 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 524,288 | multi_niah | ssa_bf16 | hybrid_center | OK | 100.0% | 20.33 | 25791.5 | 84.46 | 48.00 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 524,288 | ruler_vt | ssa_bf16 | hybrid_center | OK | 100.0% | 20.30 | 25832.7 | 86.34 | 48.00 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 524,288 | ruler_cwe | ssa_bf16 | hybrid_center | OK | 0.0% | 17.57 | 26105.2 | 83.58 | 43.94 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 524,288 | ruler_multihop_qa | ssa_bf16 | hybrid_center | OK | 100.0% | 20.31 | 25818.3 | 85.92 | 48.00 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 524,288 | repo_qa | ssa_bf16 | hybrid_center | OK | 25.0% | 20.32 | 25795.3 | 86.20 | 48.00 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 524,288 | multi_niah | ssa_int8 | hybrid_center | OK | 100.0% | 26.15 | 20049.0 | 86.37 | 35.31 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 524,288 | ruler_vt | ssa_int8 | hybrid_center | OK | 100.0% | 26.15 | 20050.2 | 88.04 | 35.31 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 524,288 | ruler_cwe | ssa_int8 | hybrid_center | OK | 0.0% | 22.68 | 20228.6 | 88.59 | 32.84 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 524,288 | ruler_multihop_qa | ssa_int8 | hybrid_center | OK | 100.0% | 26.14 | 20055.7 | 88.68 | 35.31 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 524,288 | repo_qa | ssa_int8 | hybrid_center | OK | 25.0% | 26.15 | 20048.6 | 87.60 | 35.31 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 1,048,576 | multi_niah | dense_fa2 | none | OK | 100.0% | 661.13 | 1586.0 | 98.90 | 71.50 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 1,048,576 | ruler_vt | dense_fa2 | none | OK | 100.0% | 658.31 | 1592.8 | 72.17 | 71.50 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 1,048,576 | ruler_cwe | dense_fa2 | none | OK | 0.0% | 506.75 | 1810.6 | 64.28 | 64.37 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 1,048,576 | ruler_multihop_qa | dense_fa2 | none | OK | 0.0% | 658.04 | 1593.5 | 74.66 | 71.50 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 1,048,576 | repo_qa | dense_fa2 | none | OK | 50.0% | 658.73 | 1591.8 | 71.95 | 71.50 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 1,048,576 | multi_niah | ssa_bf16 | hybrid_center | OOM | - | - | - | - | - |
+| Qwen/Qwen2.5-7B-Instruct-1M | 1,048,576 | ruler_vt | ssa_bf16 | hybrid_center | OOM | - | - | - | - | - |
+| Qwen/Qwen2.5-7B-Instruct-1M | 1,048,576 | ruler_cwe | ssa_bf16 | hybrid_center | OOM | - | - | - | - | - |
+| Qwen/Qwen2.5-7B-Instruct-1M | 1,048,576 | ruler_multihop_qa | ssa_bf16 | hybrid_center | OOM | - | - | - | - | - |
+| Qwen/Qwen2.5-7B-Instruct-1M | 1,048,576 | repo_qa | ssa_bf16 | hybrid_center | OOM | - | - | - | - | - |
+| Qwen/Qwen2.5-7B-Instruct-1M | 1,048,576 | multi_niah | ssa_int8 | hybrid_center | OK | 0.0% | 55.73 | 18815.2 | 91.90 | 55.10 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 1,048,576 | ruler_vt | ssa_int8 | hybrid_center | OK | 100.0% | 55.69 | 18829.0 | 89.13 | 55.10 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 1,048,576 | ruler_cwe | ssa_int8 | hybrid_center | OK | 0.0% | 48.13 | 19061.6 | 88.19 | 50.15 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 1,048,576 | ruler_multihop_qa | ssa_int8 | hybrid_center | OK | 0.0% | 55.67 | 18834.5 | 91.07 | 55.10 |
+| Qwen/Qwen2.5-7B-Instruct-1M | 1,048,576 | repo_qa | ssa_int8 | hybrid_center | OK | 25.0% | 55.66 | 18840.0 | 92.01 | 55.10 |
+
+## Table 2 — Beyond-VRAM CPU-Offload (`offload_lossless`, Tagged Separately)
+
+_No CPU-offload trials recorded._
