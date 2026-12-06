@@ -490,3 +490,51 @@ def test_qwen25_dense_model_patch_and_dual_chunk_yarn_parity(cuda_device: torch.
     c14 = SSAConfig.from_yaml(repo_root / "configs" / "ssa_qwen25_14b_1m.yaml")
     assert (c7.num_hidden_layers, c7.num_attention_heads, c7.num_key_value_heads) == (28, 28, 4)
     assert (c14.num_hidden_layers, c14.num_attention_heads, c14.num_key_value_heads) == (48, 40, 8)
+
+
+def test_public_subq_ssa_quickstart_api(cuda_device: torch.device) -> None:
+    """Verify the top-level subq_ssa 5-line quickstart API works end-to-end with generate()."""
+    from transformers import Qwen2Config, Qwen2ForCausalLM
+
+    from subq_ssa import (
+        SSAConfig as PublicSSAConfig,
+        create_ssa_cache_for_model as public_create_cache,
+        patch_hf_model_with_ssa as public_patch,
+    )
+
+    cfg = Qwen2Config(
+        vocab_size=512,
+        hidden_size=256,
+        intermediate_size=512,
+        num_hidden_layers=2,
+        num_attention_heads=8,
+        num_key_value_heads=2,
+        max_position_embeddings=2048,
+        rope_parameters={"rope_type": "default", "rope_theta": 10_000_000.0},
+    )
+    model = Qwen2ForCausalLM(cfg).to(device=cuda_device, dtype=torch.bfloat16).eval()
+    ssa_cfg = PublicSSAConfig.from_hf_model(
+        model,
+        block_size=32,
+        superblock_size=128,
+        top_k_superblocks=4,
+        k_min=1,
+        k_max=8,
+        max_context_length=2048,
+    )
+    assert ssa_cfg.qk_norm is False
+    assert ssa_cfg.kv_dtype == "int8"
+
+    public_patch(model, ssa_cfg)
+    cache = public_create_cache(model, ssa_cfg, max_seq_len=256)
+    input_ids = torch.randint(0, 512, (1, 64), device=cuda_device)
+    with torch.no_grad():
+        out = model.generate(
+            input_ids,
+            max_new_tokens=4,
+            do_sample=False,
+            past_key_values=cache,
+            use_cache=True,
+        )
+    assert out.shape == (1, 68)
+    assert cache.get_seq_length() >= 67

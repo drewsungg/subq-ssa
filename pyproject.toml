@@ -1,26 +1,55 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "subq-ssa"
 version = "0.1.0"
-description = "Open-source Subquadratic Sparse Attention (SSA) with hierarchical routing and sublinear KV cache."
+description = "Drop-in, zero-compile 1M-context sparse attention and asymmetric INT8 KV archive for HuggingFace Transformers."
 readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Andrew Sung" }]
 requires-python = ">=3.10"
-dependencies = [
-    "torch",
+keywords = [
+    "llm",
+    "sparse-attention",
+    "long-context",
+    "triton",
+    "kv-cache",
+    "int8",
     "transformers",
-    "pyyaml",
-    "einops",
-    "pytest",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
+dependencies = [
+    "torch>=2.4",
+    "transformers>=4.46",
+    "pyyaml>=6.0",
+    "einops>=0.7",
 ]
 
+[project.urls]
+Homepage = "https://github.com/drewsungg/subq-ssa"
+Repository = "https://github.com/drewsungg/subq-ssa"
+Issues = "https://github.com/drewsungg/subq-ssa/issues"
+
 [project.optional-dependencies]
-dev = ["ruff", "mypy"]
+dev = ["pytest>=8.0", "ruff", "mypy", "build"]
+plots = ["matplotlib>=3.8"]
 
 [tool.setuptools]
-packages = ["kernels", "models", "training", "evals"]
+packages = ["subq_ssa", "kernels", "models", "training", "evals"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 import math
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import yaml
 
@@ -96,3 +96,59 @@ class SSAConfig:
         if not isinstance(raw, dict):
             raise ValueError(f"Expected mapping in YAML config {path}, got {type(raw).__name__}.")
         return cls(**raw)
+
+    @classmethod
+    def from_hf_model(cls, model_or_config: Any, **overrides: Any) -> "SSAConfig":
+        """Build a v0.1 H100-verified SSAConfig directly from a HuggingFace model or config."""
+        cfg = getattr(model_or_config, "config", model_or_config)
+        text_cfg = getattr(cfg, "text_config", cfg)
+
+        num_layers = int(getattr(text_cfg, "num_hidden_layers"))
+        num_heads = int(getattr(text_cfg, "num_attention_heads"))
+        num_kv_heads = int(getattr(text_cfg, "num_key_value_heads", num_heads))
+        head_dim = int(
+            getattr(text_cfg, "head_dim", None)
+            or (int(getattr(text_cfg, "hidden_size")) // num_heads)
+        )
+        rope_params = getattr(text_cfg, "rope_parameters", None) or {}
+        rope_theta = float(
+            rope_params.get("rope_theta", getattr(text_cfg, "rope_theta", 10_000_000.0))
+        )
+
+        # Detect QK-norm from layer 0 when a model instance is passed
+        qk_norm = bool(getattr(text_cfg, "qk_norm", False))
+        inner = getattr(model_or_config, "model", model_or_config)
+        backbone = getattr(inner, "language_model", inner)
+        layers = getattr(backbone, "layers", None)
+        if layers is not None and len(layers) > 0:
+            attn0 = getattr(layers[0], "self_attn", None)
+            if attn0 is not None:
+                qk_norm = getattr(attn0, "q_norm", None) is not None
+
+        kwargs: dict[str, Any] = {
+            "base_model_id": str(getattr(cfg, "_name_or_path", "custom") or "custom"),
+            "num_hidden_layers": num_layers,
+            "num_attention_heads": num_heads,
+            "num_key_value_heads": num_kv_heads,
+            "head_dim": head_dim,
+            "qk_norm": qk_norm,
+            "block_size": 64,
+            "superblock_size": 1024,
+            "top_k_superblocks": 64,
+            "n_sink_blocks": 1,
+            "n_window_blocks": 8,
+            "k_min": 16,
+            "k_max": 64,
+            "router_type": "envelope",
+            "envelope_lambda": 0.5,
+            "rope_mitigation": "hybrid_center",
+            "rope_theta": rope_theta,
+            "fusion_mode": "unified",
+            "kv_dtype": "int8",
+            "kv_backend": "unified_zero_copy",
+            "bf16_recent_blocks": 0,
+            "enable_duo_attention": False,
+            "max_context_length": 1_048_576,
+        }
+        kwargs.update(overrides)
+        return cls(**kwargs)
