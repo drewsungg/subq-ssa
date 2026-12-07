@@ -1,4 +1,4 @@
-"""Real-text long-context benchmarks (official RULER SQuAD QA-1 & LongBench v2 pilot)."""
+"""Real-text long-context benchmarks (official RULER SQuAD QA-1 & LongBench v2)."""
 
 from __future__ import annotations
 
@@ -12,9 +12,11 @@ from evals.hard_benchmarks import _encode
 
 _SQUAD_CACHE: list[dict[str, Any]] | None = None
 _LONGBENCH_V2_CACHE: list[dict[str, Any]] | None = None
+_LB2_FIT_CACHE: dict[tuple[int, int, int], list[dict[str, Any]]] = {}
 
 _OFFLINE_SQUAD_FALLBACK: list[dict[str, Any]] = [
     {
+        "id": "offline_sq_0",
         "context": (
             "Super Bowl 50 was an American football game to determine the champion of the National "
             "Football League for the 2015 season. The American Football Conference champion Denver "
@@ -26,6 +28,7 @@ _OFFLINE_SQUAD_FALLBACK: list[dict[str, Any]] = [
         "answers": ["Denver Broncos"],
     },
     {
+        "id": "offline_sq_1",
         "context": (
             "Nikola Tesla was a Serbian-American inventor, electrical engineer, mechanical engineer, "
             "and futurist best known for his contributions to the design of the modern alternating "
@@ -36,6 +39,7 @@ _OFFLINE_SQUAD_FALLBACK: list[dict[str, Any]] = [
         "answers": ["1884"],
     },
     {
+        "id": "offline_sq_2",
         "context": (
             "The Amazon rainforest, also known in English as Amazonia, is a moist broadleaf tropical "
             "rainforest in the Amazon biome that covers most of the Amazon basin of South America. "
@@ -46,6 +50,7 @@ _OFFLINE_SQUAD_FALLBACK: list[dict[str, Any]] = [
         "answers": ["Sixty percent", "60%", "60"],
     },
     {
+        "id": "offline_sq_3",
         "context": (
             "The Eiffel Tower is a wrought-iron lattice tower on the Champ de Mars in Paris, France. "
             "It is named after the engineer Gustave Eiffel, whose company designed and built the "
@@ -59,6 +64,7 @@ _OFFLINE_SQUAD_FALLBACK: list[dict[str, Any]] = [
 
 _OFFLINE_LB2_FALLBACK: list[dict[str, Any]] = [
     {
+        "_id": "offline_lb_0",
         "context": (
             "In 1974, researchers at Bell Labs finalized early Unix Version 5 in C rather than "
             "assembly language, making the operating system portable across minicomputers."
@@ -71,6 +77,7 @@ _OFFLINE_LB2_FALLBACK: list[dict[str, Any]] = [
         "answer": "B",
     },
     {
+        "_id": "offline_lb_1",
         "context": (
             "The James Webb Space Telescope operates at the Sun-Earth L2 Lagrange point roughly "
             "1.5 million kilometers from Earth, using a 6.5-meter gold-coated beryllium primary mirror."
@@ -92,20 +99,21 @@ def _normalize_text(s: str) -> str:
     return " ".join(s.split())
 
 
-def _load_squad_items() -> list[dict[str, Any]]:
+def _load_squad_items(*, allow_offline_fallback: bool = False) -> tuple[list[dict[str, Any]], bool]:
     global _SQUAD_CACHE
     if _SQUAD_CACHE is not None:
-        return _SQUAD_CACHE
+        return _SQUAD_CACHE, False
     try:
         from datasets import load_dataset
 
         ds = load_dataset("rajpurkar/squad", split="validation")
         items: list[dict[str, Any]] = []
-        for row in ds:
+        for idx, row in enumerate(ds):
             ans_list = row.get("answers", {}).get("text", [])
             if ans_list and row.get("context") and row.get("question"):
                 items.append(
                     {
+                        "id": str(row.get("id", f"squad_{idx}")),
                         "context": str(row["context"]),
                         "question": str(row["question"]),
                         "answers": [str(a) for a in ans_list],
@@ -113,32 +121,60 @@ def _load_squad_items() -> list[dict[str, Any]]:
                 )
         if items:
             _SQUAD_CACHE = items
-            return items
-    except Exception:
-        pass
-    _SQUAD_CACHE = list(_OFFLINE_SQUAD_FALLBACK)
-    return _SQUAD_CACHE
+            return items, False
+    except Exception as exc:
+        if not allow_offline_fallback:
+            raise RuntimeError(
+                "Failed to load 'rajpurkar/squad' from HuggingFace datasets. "
+                "Install `datasets` and verify network/HF cache access."
+            ) from exc
+    if not allow_offline_fallback:
+        raise RuntimeError("Loaded empty 'rajpurkar/squad' dataset.")
+    return list(_OFFLINE_SQUAD_FALLBACK), True
 
 
-def _load_longbench_v2_items() -> list[dict[str, Any]]:
+def _load_longbench_v2_items(*, allow_offline_fallback: bool = False) -> tuple[list[dict[str, Any]], bool]:
     global _LONGBENCH_V2_CACHE
     if _LONGBENCH_V2_CACHE is not None:
-        return _LONGBENCH_V2_CACHE
+        return _LONGBENCH_V2_CACHE, False
     try:
         from datasets import load_dataset
 
         ds = load_dataset("THUDM/LongBench-v2", split="train")
         items: list[dict[str, Any]] = []
-        for row in ds:
+        for idx, row in enumerate(ds):
             if row.get("context") and row.get("question") and row.get("answer"):
-                items.append(dict(row))
+                rec = dict(row)
+                rec.setdefault("_id", f"lb2_{idx}")
+                items.append(rec)
         if items:
             _LONGBENCH_V2_CACHE = items
-            return items
-    except Exception:
-        pass
-    _LONGBENCH_V2_CACHE = list(_OFFLINE_LB2_FALLBACK)
-    return _LONGBENCH_V2_CACHE
+            return items, False
+    except Exception as exc:
+        if not allow_offline_fallback:
+            raise RuntimeError(
+                "Failed to load 'THUDM/LongBench-v2' from HuggingFace datasets. "
+                "Install `datasets` and verify network/HF cache access."
+            ) from exc
+    if not allow_offline_fallback:
+        raise RuntimeError("Loaded empty 'THUDM/LongBench-v2' dataset.")
+    return list(_OFFLINE_LB2_FALLBACK), True
+
+
+def _select_squad_item(
+    items: list[dict[str, Any]],
+    *,
+    seed: int,
+    sample_idx: int,
+) -> tuple[dict[str, Any], list[int]]:
+    if sample_idx < 0 or sample_idx >= len(items):
+        raise ValueError(
+            f"sample_idx={sample_idx} out of range for SQuAD dataset of size {len(items)} "
+            "(sampling without replacement)."
+        )
+    perm_gen = torch.Generator(device="cpu").manual_seed(seed)
+    perm = torch.randperm(len(items), generator=perm_gen).tolist()
+    return items[perm[sample_idx]], perm
 
 
 def build_ruler_squad_qa_prompt(
@@ -146,19 +182,17 @@ def build_ruler_squad_qa_prompt(
     target_len: int,
     *,
     seed: int = 0,
-    allow_offline_fallback: bool = True,
-) -> tuple[torch.Tensor, list[str], list[int]]:
+    sample_idx: int = 0,
+    allow_offline_fallback: bool = False,
+    allow_paragraph_repeats: bool = False,
+) -> tuple[torch.Tensor, list[str], list[int], dict[str, Any]]:
     """Build an official RULER-style SQuAD QA-1 prompt with real Wikipedia distractors.
 
-    Returns `(prompt_ids [1, N], gold_answers, gold_paragraph_token_positions)`.
+    Samples questions without replacement (`sample_idx` into deterministic `seed` permutation)
+    and forbids repeating distractor paragraphs unless `allow_paragraph_repeats=True`.
     """
-    items = _load_squad_items()
-    if not allow_offline_fallback and items == _OFFLINE_SQUAD_FALLBACK:
-        raise RuntimeError("Could not load rajpurkar/squad from HuggingFace datasets.")
-
-    gen = torch.Generator(device="cpu").manual_seed(seed)
-    gold_idx = int(torch.randint(0, len(items), (1,), generator=gen).item())
-    gold_item = items[gold_idx]
+    items, used_fallback = _load_squad_items(allow_offline_fallback=allow_offline_fallback)
+    gold_item, perm = _select_squad_item(items, seed=seed, sample_idx=sample_idx)
     gold_ctx = gold_item["context"]
 
     query_text = (
@@ -172,31 +206,73 @@ def build_ruler_squad_qa_prompt(
     pad_budget = max(0, haystack_budget - len(gold_ids))
 
     # Build real-text distractor haystack from distinct SQuAD paragraphs
+    sample_gen = torch.Generator(device="cpu").manual_seed(seed + sample_idx)
+    d_perm = torch.randperm(len(items), generator=sample_gen).tolist()
     distractor_ids: list[int] = []
     seen_contexts = {gold_ctx}
-    perm = torch.randperm(len(items), generator=gen).tolist()
     cursor = 0
+    paragraph_repeats = 0
     while len(distractor_ids) < pad_budget:
-        if cursor < len(perm):
-            cand = items[perm[cursor]]["context"]
+        if cursor < len(d_perm):
+            cand = items[d_perm[cursor]]["context"]
             cursor += 1
             if cand in seen_contexts:
                 continue
             seen_contexts.add(cand)
             distractor_ids.extend(_encode(tokenizer, f"\nDocument:\n{cand}\n"))
         else:
-            # Only repeat if target_len exceeds unique validation paragraphs
+            if not allow_paragraph_repeats:
+                raise ValueError(
+                    f"SQuAD unique validation paragraphs exhausted before reaching target_len={target_len} "
+                    f"(got {len(distractor_ids)} < {pad_budget} tokens). Use a shorter context or a longer-document task."
+                )
             if not distractor_ids:
                 distractor_ids.extend(_encode(tokenizer, "\nDocument:\n" + gold_ctx + "\n"))
-            distractor_ids.extend(distractor_ids[: max(1, pad_budget - len(distractor_ids))])
+            paragraph_repeats += 1
+            need = pad_budget - len(distractor_ids)
+            distractor_ids.extend(distractor_ids[: max(1, need)])
     distractor_ids = distractor_ids[:pad_budget]
 
-    depth = 0.06 + 0.88 * float(torch.rand(1, generator=gen).item())
+    depth = 0.06 + 0.88 * float(torch.rand(1, generator=sample_gen).item())
     insert_pos = min(pad_budget, int(depth * pad_budget))
     tokens = distractor_ids[:insert_pos] + gold_ids + distractor_ids[insert_pos:]
     gold_positions = list(range(insert_pos, insert_pos + len(gold_ids)))
     tokens.extend(query_ids)
-    return torch.tensor([tokens], dtype=torch.long), list(gold_item["answers"]), gold_positions
+
+    meta = {
+        "dataset_name": "offline_squad_fallback" if used_fallback else "rajpurkar/squad:validation",
+        "dataset_size": len(items),
+        "item_id": gold_item["id"],
+        "full_context_preserved": True,
+        "paragraph_repeats": paragraph_repeats,
+        "perm_hash": perm[sample_idx],
+    }
+    return torch.tensor([tokens], dtype=torch.long), list(gold_item["answers"]), gold_positions, meta
+
+
+def build_ruler_squad_closed_book_prompt(
+    tokenizer: Any,
+    *,
+    seed: int = 0,
+    sample_idx: int = 0,
+    allow_offline_fallback: bool = False,
+) -> tuple[torch.Tensor, list[str], dict[str, Any]]:
+    """Build a zero-context closed-book control prompt for the exact paired SQuAD question."""
+    items, used_fallback = _load_squad_items(allow_offline_fallback=allow_offline_fallback)
+    gold_item, _ = _select_squad_item(items, seed=seed, sample_idx=sample_idx)
+    query_text = (
+        f"Answer the question concisely with only the exact answer.\n"
+        f"Question: {gold_item['question']}\nAnswer:"
+    )
+    tokens = _encode(tokenizer, query_text)
+    meta = {
+        "dataset_name": "offline_squad_fallback" if used_fallback else "rajpurkar/squad:validation",
+        "dataset_size": len(items),
+        "item_id": gold_item["id"],
+        "full_context_preserved": True,
+        "paragraph_repeats": 0,
+    }
+    return torch.tensor([tokens], dtype=torch.long), list(gold_item["answers"]), meta
 
 
 def score_squad_answer(decoded: str, gold_answers: list[str] | str) -> float:
@@ -217,26 +293,58 @@ def build_longbench_v2_prompt(
     target_len: int,
     *,
     seed: int = 0,
-) -> tuple[torch.Tensor, str]:
-    """Build a LongBench-v2 multiple-choice prompt trimmed to fit `target_len`."""
-    items = _load_longbench_v2_items()
-    gen = torch.Generator(device="cpu").manual_seed(seed)
-    idx = int(torch.randint(0, len(items), (1,), generator=gen).item())
-    item = items[idx]
+    sample_idx: int = 0,
+    allow_offline_fallback: bool = False,
+) -> tuple[torch.Tensor, str, dict[str, Any]]:
+    """Build a LongBench-v2 prompt filtering strictly to items whose FULL context fits `target_len`."""
+    items, used_fallback = _load_longbench_v2_items(allow_offline_fallback=allow_offline_fallback)
+    cache_key = (id(tokenizer), int(target_len), len(items))
+    fitting = _LB2_FIT_CACHE.get(cache_key)
+    if fitting is None:
+        fitting = []
+        for item in items:
+            q_txt = (
+                f"\nQuestion: {item['question']}\n"
+                f"A. {item['choice_A']}\n"
+                f"B. {item['choice_B']}\n"
+                f"C. {item['choice_C']}\n"
+                f"D. {item['choice_D']}\n"
+                f"Answer with only the single choice letter (A, B, C, or D):"
+            )
+            q_ids = _encode(tokenizer, q_txt)
+            c_ids = _encode(tokenizer, str(item["context"]))
+            if len(c_ids) + len(q_ids) <= target_len:
+                fitting.append({"item": item, "tokens": c_ids + q_ids})
+        _LB2_FIT_CACHE[cache_key] = fitting
 
-    query_text = (
-        f"\nQuestion: {item['question']}\n"
-        f"A. {item['choice_A']}\n"
-        f"B. {item['choice_B']}\n"
-        f"C. {item['choice_C']}\n"
-        f"D. {item['choice_D']}\n"
-        f"Answer with only the single choice letter (A, B, C, or D):"
+    if not fitting:
+        raise ValueError(
+            f"No LongBench-v2 items fit completely within target_len={target_len} tokens "
+            "(truncation is disabled to preserve gold-label validity)."
+        )
+    if sample_idx < 0 or sample_idx >= len(fitting):
+        raise ValueError(
+            f"sample_idx={sample_idx} exceeds {len(fitting)} LongBench-v2 items fitting within {target_len} tokens "
+            "(sampling without replacement)."
+        )
+
+    perm_gen = torch.Generator(device="cpu").manual_seed(seed)
+    perm = torch.randperm(len(fitting), generator=perm_gen).tolist()
+    chosen = fitting[perm[sample_idx]]
+    raw_item = chosen["item"]
+    meta = {
+        "dataset_name": "offline_lb2_fallback" if used_fallback else "THUDM/LongBench-v2:train",
+        "dataset_size": len(fitting),
+        "total_dataset_size": len(items),
+        "item_id": str(raw_item.get("_id", perm[sample_idx])),
+        "full_context_preserved": True,
+        "paragraph_repeats": 0,
+    }
+    return (
+        torch.tensor([chosen["tokens"]], dtype=torch.long),
+        str(raw_item["answer"]).strip().upper(),
+        meta,
     )
-    query_ids = _encode(tokenizer, query_text)
-    ctx_budget = max(32, target_len - len(query_ids))
-    ctx_ids = _encode(tokenizer, str(item["context"]))[:ctx_budget]
-    tokens = ctx_ids + query_ids
-    return torch.tensor([tokens], dtype=torch.long), str(item["answer"]).strip().upper()
 
 
 def score_mc_answer(decoded: str, gold_letter: str) -> float:

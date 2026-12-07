@@ -531,22 +531,85 @@ def test_randomized_depths_and_real_benchmarks_offline() -> None:
     ids_rq2, _ = build_codebase_qa_prompt(tok, repo_root, 16384, seed=2)
     assert not torch.equal(ids_rq1, ids_rq2)
 
-    # Test real_benchmarks offline deterministic behavior without network calls
-    orig_sq, orig_lb = rb._SQUAD_CACHE, rb._LONGBENCH_V2_CACHE
+    # Test real_benchmarks offline deterministic behavior, fail-loud guard, no-truncation, and closed-book pairing
+    from evals.real_benchmarks import build_ruler_squad_closed_book_prompt
+
+    orig_sq, orig_lb, orig_fit = rb._SQUAD_CACHE, rb._LONGBENCH_V2_CACHE, dict(rb._LB2_FIT_CACHE)
     try:
+        rb._SQUAD_CACHE = None
+        rb._LONGBENCH_V2_CACHE = None
+        rb._LB2_FIT_CACHE.clear()
+
+        # Fail loudly when HF datasets unavailable and allow_offline_fallback=False
+        orig_import = __import__
+
+        def _block_datasets(name, *args, **kwargs):
+            if name == "datasets":
+                raise ImportError("blocked for test")
+            return orig_import(name, *args, **kwargs)
+
+        import builtins
+
+        old_imp = builtins.__import__
+        builtins.__import__ = _block_datasets
+        try:
+            with pytest.raises(RuntimeError):
+                build_ruler_squad_qa_prompt(tok, 512, seed=0, allow_offline_fallback=False)
+            with pytest.raises(RuntimeError):
+                build_longbench_v2_prompt(tok, 512, seed=0, allow_offline_fallback=False)
+        finally:
+            builtins.__import__ = old_imp
+
+        # Offline fallback with explicit flag + SQuAD closed-book pairing + no-repeat guard
         rb._SQUAD_CACHE = list(_OFFLINE_SQUAD_FALLBACK)
-        rb._LONGBENCH_V2_CACHE = list(_OFFLINE_LB2_FALLBACK)
-        sq_ids, sq_ans, sq_pos = build_ruler_squad_qa_prompt(tok, 512, seed=11)
+        rb._LONGBENCH_V2_CACHE = [
+            *_OFFLINE_LB2_FALLBACK,
+            {
+                "_id": "too_long_lb2",
+                "context": "x " * 2000,
+                "question": "Too long?",
+                "choice_A": "A",
+                "choice_B": "B",
+                "choice_C": "C",
+                "choice_D": "D",
+                "answer": "A",
+            },
+        ]
+        sq_ids, sq_ans, sq_pos, sq_meta = build_ruler_squad_qa_prompt(
+            tok, 512, seed=11, sample_idx=0, allow_offline_fallback=True
+        )
+        cb_ids, cb_ans, cb_meta = build_ruler_squad_closed_book_prompt(
+            tok, seed=11, sample_idx=0, allow_offline_fallback=True
+        )
         assert sq_ids.shape[1] >= 100 and len(sq_pos) > 0
+        assert sq_ans == cb_ans and sq_meta["item_id"] == cb_meta["item_id"]
+        assert cb_ids.shape[1] < sq_ids.shape[1]
+        assert sq_meta["dataset_size"] == 4 and sq_meta["paragraph_repeats"] == 0
         assert score_squad_answer(f"The answer is {sq_ans[0]}.", sq_ans) == 1.0
         assert score_squad_answer("completely wrong text", sq_ans) == 0.0
 
-        lb_ids, lb_ans = build_longbench_v2_prompt(tok, 256, seed=3)
-        assert lb_ids.shape[1] > 20 and lb_ans in ("A", "B", "C", "D")
-        assert score_mc_answer(f"Answer: {lb_ans}", lb_ans) == 1.0
-        assert score_mc_answer("Answer: Z", lb_ans) == 0.0
+        with pytest.raises(ValueError, match="exhausted"):
+            build_ruler_squad_qa_prompt(tok, 100_000, seed=11, sample_idx=0, allow_offline_fallback=True)
+
+        # LongBench-v2 filters out over-length item & samples without replacement
+        lb_ids0, lb_ans0, lb_meta0 = build_longbench_v2_prompt(
+            tok, 400, seed=3, sample_idx=0, allow_offline_fallback=True
+        )
+        lb_ids1, lb_ans1, lb_meta1 = build_longbench_v2_prompt(
+            tok, 400, seed=3, sample_idx=1, allow_offline_fallback=True
+        )
+        assert lb_meta0["dataset_size"] == 2 and lb_meta0["total_dataset_size"] == 3
+        assert lb_meta0["full_context_preserved"] is True
+        assert lb_meta0["item_id"] != lb_meta1["item_id"]
+        assert lb_ids0.shape[1] <= 400 and lb_ids1.shape[1] <= 400
+        with pytest.raises(ValueError, match="without replacement"):
+            build_longbench_v2_prompt(tok, 400, seed=3, sample_idx=2, allow_offline_fallback=True)
+        assert score_mc_answer(f"Answer: {lb_ans0}", lb_ans0) == 1.0
+        assert score_mc_answer("Answer: Z", lb_ans1) == 0.0
     finally:
         rb._SQUAD_CACHE, rb._LONGBENCH_V2_CACHE = orig_sq, orig_lb
+        rb._LB2_FIT_CACHE.clear()
+        rb._LB2_FIT_CACHE.update(orig_fit)
 
 
 def test_stage1_real_text_router_ckpt_roundtrip(cuda_device: torch.device, tmp_path: Path) -> None:
@@ -572,8 +635,12 @@ def test_stage1_real_text_router_ckpt_roundtrip(cuda_device: torch.device, tmp_p
         )
 
     tok = _SmokeTokenizer()
-    train_ds = RealTextChunkDataset(tok, seq_len=128, source="local_dir", data_path=data_dir, split="train", max_chunks=4)
-    val_ds = RealTextChunkDataset(tok, seq_len=128, source="local_dir", data_path=data_dir, split="val", max_chunks=2)
+    train_ds = RealTextChunkDataset(
+        tok, seq_len=128, source="local_dir", data_path=data_dir, split="train", max_chunks=4, min_doc_chars=100
+    )
+    val_ds = RealTextChunkDataset(
+        tok, seq_len=128, source="local_dir", data_path=data_dir, split="val", max_chunks=2, min_doc_chars=100
+    )
     assert len(train_ds) >= 1 and len(val_ds) >= 1
 
     qcfg = Qwen2Config(

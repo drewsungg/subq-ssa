@@ -45,7 +45,8 @@ Repository = "https://github.com/drewsungg/subq-ssa"
 Issues = "https://github.com/drewsungg/subq-ssa/issues"
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0", "ruff", "mypy", "build"]
+eval = ["datasets>=2.20"]
+dev = ["pytest>=8.0", "datasets>=2.20", "ruff", "mypy", "build"]
 plots = ["matplotlib>=3.8"]
 
 [tool.setuptools]

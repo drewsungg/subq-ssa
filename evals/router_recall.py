@@ -442,6 +442,12 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--mitigations", type=str, default="none,freq_mask,pair_norm,hybrid_center")
     parser.add_argument("--superblock-sizes", type=str, default="4096")
     parser.add_argument("--top-k-superblocks", type=int, default=16)
+    parser.add_argument("--k-max", type=int, default=None)
+    parser.add_argument("--router-types", type=str, default=None, help="Comma-separated router types (e.g. envelope,lightning_fp8).")
+    parser.add_argument("--router-ckpt", type=str, default=None, help="Optional Stage-1 distilled router checkpoint (.pt).")
+    parser.add_argument("--task", type=str, default="multi_niah", choices=["multi_niah", "ruler_qa_squad", "repo_qa"])
+    parser.add_argument("--num-samples", type=int, default=1)
+    parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--chunk-size", type=int, default=4096)
     parser.add_argument("--output-jsonl", type=str, default=None)
     parser.add_argument("--output-md", type=str, default=None)
@@ -460,7 +466,7 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     from transformers import AutoModelForCausalLM, AutoTokenizer
-    from evals.eval_h100_suite import build_multi_needle_prompt
+    from evals.eval_h100_suite import _build_task_prompt_with_meta
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
@@ -473,47 +479,74 @@ def main(argv: list[str] | None = None) -> None:
     ctx_lens = [int(x.strip()) for x in args.context_lens.split(",") if x.strip()]
     mitigations = [x.strip() for x in args.mitigations.split(",") if x.strip()]
     sb_sizes = [int(x.strip()) for x in args.superblock_sizes.split(",") if x.strip()]
+    router_types = (
+        [x.strip() for x in args.router_types.split(",") if x.strip()]
+        if args.router_types
+        else [base_cfg.router_type]
+    )
+    repo_root = Path(__file__).resolve().parents[1]
 
     rows = []
     for ctx_len in ctx_lens:
         if ctx_len > orig_max_pos:
             apply_yarn_to_hf_model(model, max_context_length=ctx_len)
-        prompt_ids, _, needle_pos = build_multi_needle_prompt(
-            tokenizer, target_len=ctx_len, num_needles=4, seed=42
-        )
-        for sb_sz in sb_sizes:
-            for mit in mitigations:
-                lam = 0.5 if mit == "hybrid_center" and base_cfg.envelope_lambda == 1.0 else base_cfg.envelope_lambda
-                cfg = replace(
-                    base_cfg,
-                    superblock_size=sb_sz,
-                    top_k_superblocks=args.top_k_superblocks,
-                    rope_mitigation=mit,  # type: ignore[arg-type]
-                    envelope_lambda=lam,
-                    max_context_length=max(base_cfg.max_context_length, ctx_len + 64),
-                )
-                patch_hf_model_with_ssa(model, cfg, apply_yarn=False)
-                res = evaluate_router_recall_for_prompt(
-                    model,
-                    prompt_ids,
-                    cfg,
-                    chunk_size=args.chunk_size,
-                    needle_token_positions=needle_pos,
-                )
-                row = {
-                    "model_id": args.model,
-                    "router_type": cfg.router_type,
-                    "rope_mitigation": mit,
-                    "superblock_size": sb_sz,
-                    "top_k_superblocks": args.top_k_superblocks,
-                    **res,
-                }
-                rows.append(row)
-                if args.output_jsonl:
-                    p = Path(args.output_jsonl)
-                    p.parent.mkdir(parents=True, exist_ok=True)
-                    with p.open("a", encoding="utf-8") as f:
-                        f.write(json.dumps(row) + "\n")
+        for sample_idx in range(max(1, args.num_samples)):
+            sample_seed = args.seed + sample_idx
+            prompt_ids, _, needle_pos, _, _ = _build_task_prompt_with_meta(
+                args.task,
+                tokenizer,
+                ctx_len,
+                sample_seed,
+                repo_root,
+                sample_idx=sample_idx,
+                base_seed=args.seed,
+                allow_offline_fallback=False,
+            )
+            for rtype in router_types:
+                for sb_sz in sb_sizes:
+                    for mit in mitigations:
+                        lam = 0.5 if mit == "hybrid_center" and base_cfg.envelope_lambda == 1.0 else base_cfg.envelope_lambda
+                        cfg = replace(
+                            base_cfg,
+                            router_type=rtype,  # type: ignore[arg-type]
+                            superblock_size=sb_sz,
+                            top_k_superblocks=args.top_k_superblocks,
+                            k_max=args.k_max if args.k_max is not None else base_cfg.k_max,
+                            rope_mitigation=mit,  # type: ignore[arg-type]
+                            envelope_lambda=lam,
+                            max_context_length=max(base_cfg.max_context_length, ctx_len + 64),
+                        )
+                        patch_hf_model_with_ssa(model, cfg, apply_yarn=False)
+                        if args.router_ckpt and rtype != "envelope":
+                            from training.train_ssa import load_router_checkpoint
+
+                            load_router_checkpoint(model, args.router_ckpt)
+                        res = evaluate_router_recall_for_prompt(
+                            model,
+                            prompt_ids,
+                            cfg,
+                            chunk_size=args.chunk_size,
+                            needle_token_positions=needle_pos,
+                        )
+                        row = {
+                            "model_id": args.model,
+                            "task": args.task,
+                            "sample_idx": sample_idx,
+                            "seed": sample_seed,
+                            "router_type": cfg.router_type,
+                            "router_ckpt": args.router_ckpt if rtype != "envelope" else None,
+                            "rope_mitigation": mit,
+                            "superblock_size": sb_sz,
+                            "top_k_superblocks": args.top_k_superblocks,
+                            "k_max": cfg.k_max,
+                            **res,
+                        }
+                        rows.append(row)
+                        if args.output_jsonl:
+                            p = Path(args.output_jsonl)
+                            p.parent.mkdir(parents=True, exist_ok=True)
+                            with p.open("a", encoding="utf-8") as f:
+                                f.write(json.dumps(row) + "\n")
 
     md = render_router_recall_markdown(rows)
     print(md)

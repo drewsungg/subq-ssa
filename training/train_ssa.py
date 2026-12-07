@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import replace
+import inspect
 import json
 from collections.abc import Iterable
 from itertools import cycle
@@ -89,6 +90,8 @@ def _compute_layer_kl_losses(
             q_chunk_tokens=q_chunk_tokens,
         )
         losses.append(router_kl_distillation_loss(rout.block_scores, teacher_mass))
+        attn.last_teacher_qk = None
+        attn.last_router_output = None
     return losses
 
 
@@ -101,7 +104,7 @@ def train_stage1_router_distillation(
     weight_decay: float = 0.0,
     max_grad_norm: float = 1.0,
     train_gates: bool = False,
-    q_chunk_tokens: int = 512,
+    q_chunk_tokens: int = 256,
     device: torch.device | str | None = None,
 ) -> dict[str, Any]:
     """Stage-1: Freeze backbone and distill block-level dense attention mass into SSA routers."""
@@ -112,6 +115,7 @@ def train_stage1_router_distillation(
     trainable_params = freeze_backbone_for_router_distillation(model, train_gates=train_gates)
     ssa_modules = get_ssa_attention_modules(model)
     optimizer = torch.optim.AdamW(trainable_params, lr=lr, weight_decay=weight_decay)
+    supports_logits_to_keep = "logits_to_keep" in inspect.signature(model.forward).parameters
 
     loss_history: list[float] = []
     start_vram = _track_vram_start(dev)
@@ -127,7 +131,10 @@ def train_stage1_router_distillation(
             input_ids, _ = _extract_batch(batch, dev)
 
             optimizer.zero_grad(set_to_none=True)
-            _ = model(input_ids=input_ids, use_cache=False)
+            fwd_kw: dict[str, Any] = {"input_ids": input_ids, "use_cache": False}
+            if supports_logits_to_keep:
+                fwd_kw["logits_to_keep"] = 1
+            _ = model(**fwd_kw)
 
             layer_kls = _compute_layer_kl_losses(ssa_modules, q_chunk_tokens=q_chunk_tokens)
             if not layer_kls:
@@ -329,8 +336,10 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--toy", action="store_true", help="Use a small 2-layer toy Qwen3 model.")
     parser.add_argument("--config", type=str, default="configs/ssa_qwen3_8b_4m.yaml", help="SSAConfig YAML.")
     parser.add_argument("--stage", choices=["1_distill", "2_adapt"], default="1_distill")
-    parser.add_argument("--dataset", choices=["synthetic", "wikitext", "local_dir"], default="synthetic")
+    parser.add_argument("--dataset", choices=["synthetic", "pg19", "wikitext", "local_dir"], default="synthetic")
     parser.add_argument("--data-path", type=str, default=None, help="Directory for --dataset local_dir.")
+    parser.add_argument("--min-doc-chars", type=int, default=4000, help="Minimum document length for real-text datasets.")
+    parser.add_argument("--q-chunk-tokens", type=int, default=256, help="Query chunk size for teacher block-mass computation.")
     parser.add_argument("--router-type", type=str, default=None, choices=["envelope", "hybrid_cmp", "lightning_fp8"])
     parser.add_argument("--save-router-only", action="store_true", help="Save lightweight router_ckpt.pt only.")
     parser.add_argument("--steps", type=int, default=20)
@@ -410,6 +419,7 @@ def main(argv: list[str] | None = None) -> None:
             data_path=args.data_path,
             split="train",
             max_chunks=max(16, args.steps * args.batch_size),
+            min_doc_chars=args.min_doc_chars,
         )
         val_ds = RealTextChunkDataset(
             tokenizer,
@@ -418,14 +428,24 @@ def main(argv: list[str] | None = None) -> None:
             data_path=args.data_path,
             split="val",
             max_chunks=8,
+            min_doc_chars=args.min_doc_chars,
         )
         val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False)
     loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=True)
 
     if args.stage == "1_distill":
-        metrics = train_stage1_router_distillation(model, loader, num_steps=args.steps, lr=args.lr, device=device)
+        metrics = train_stage1_router_distillation(
+            model,
+            loader,
+            num_steps=args.steps,
+            lr=args.lr,
+            q_chunk_tokens=args.q_chunk_tokens,
+            device=device,
+        )
         if val_loader is not None:
-            metrics["val_kl_loss"] = evaluate_router_kl_loss(model, val_loader, device=device)
+            metrics["val_kl_loss"] = evaluate_router_kl_loss(
+                model, val_loader, q_chunk_tokens=args.q_chunk_tokens, device=device
+            )
     else:
         metrics = train_stage2_sparse_adapt(
             model,

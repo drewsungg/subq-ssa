@@ -220,14 +220,17 @@ class RealTextChunkDataset(Dataset[dict[str, torch.Tensor]]):
         split: str = "train",
         val_fraction: float = 0.1,
         max_chunks: int = 256,
+        min_doc_chars: int = 4000,
         seed: int = 0,
     ) -> None:
         if split not in ("train", "val"):
             raise ValueError(f"split must be 'train' or 'val', got {split!r}.")
         self.seq_len = int(seq_len)
-        docs = self._load_documents(source=source, data_path=data_path)
+        docs = self._load_documents(source=source, data_path=data_path, min_doc_chars=min_doc_chars)
         if not docs:
-            raise ValueError(f"No documents found for RealTextChunkDataset(source={source}, data_path={data_path}).")
+            raise ValueError(
+                f"No documents (>= {min_doc_chars} chars) found for RealTextChunkDataset(source={source}, data_path={data_path})."
+            )
 
         gen = torch.Generator(device="cpu").manual_seed(seed)
         perm = torch.randperm(len(docs), generator=gen).tolist()
@@ -253,7 +256,12 @@ class RealTextChunkDataset(Dataset[dict[str, torch.Tensor]]):
         self.chunks = flat.view(n_chunks, self.seq_len)
 
     @staticmethod
-    def _load_documents(*, source: str, data_path: str | Path | None) -> list[str]:
+    def _load_documents(
+        *,
+        source: str,
+        data_path: str | Path | None,
+        min_doc_chars: int = 4000,
+    ) -> list[str]:
         if source == "local_dir":
             root = Path(data_path) if data_path is not None else Path.cwd()
             exts = {".py", ".md", ".txt", ".yaml", ".yml"}
@@ -261,9 +269,27 @@ class RealTextChunkDataset(Dataset[dict[str, torch.Tensor]]):
             for p in sorted(root.rglob("*")):
                 if p.is_file() and p.suffix.lower() in exts and ".git" not in p.parts:
                     txt = p.read_text(encoding="utf-8", errors="ignore").strip()
-                    if len(txt) >= 100:
+                    if len(txt) >= min_doc_chars:
                         docs.append(txt)
             return docs
+        if source == "pg19":
+            from datasets import load_dataset
+
+            docs = []
+            for ds_name, sp in (("emozilla/pg19-test", "test"), ("deepmind/pg19", "train")):
+                try:
+                    ds = load_dataset(ds_name, split=sp, streaming=True)
+                    for row in ds:
+                        txt = str(row.get("text", "")).strip()
+                        if len(txt) >= min_doc_chars:
+                            docs.append(txt[:250_000])
+                            if len(docs) >= 200:
+                                break
+                    if docs:
+                        return docs
+                except Exception:
+                    continue
+            raise RuntimeError("Failed to load long-book corpus ('emozilla/pg19-test' or 'deepmind/pg19').")
         if source == "wikitext":
             from datasets import load_dataset
 
@@ -273,14 +299,14 @@ class RealTextChunkDataset(Dataset[dict[str, torch.Tensor]]):
             for row in ds:
                 line = str(row.get("text", "")).strip()
                 if not line:
-                    if cur and sum(len(x) for x in cur) >= 200:
+                    if cur and sum(len(x) for x in cur) >= min_doc_chars:
                         docs.append("\n".join(cur))
                         cur = []
                         if len(docs) >= 2000:
                             break
                 else:
                     cur.append(line)
-            if cur:
+            if cur and sum(len(x) for x in cur) >= min_doc_chars:
                 docs.append("\n".join(cur))
             return docs
         raise ValueError(f"Unknown RealTextChunkDataset source: {source!r}.")

@@ -34,6 +34,7 @@ from evals.hard_benchmarks import (
 from evals.perplexity import _forward_with_cache
 from evals.real_benchmarks import (
     build_longbench_v2_prompt,
+    build_ruler_squad_closed_book_prompt,
     build_ruler_squad_qa_prompt,
     score_mc_answer,
     score_squad_answer,
@@ -571,15 +572,21 @@ def _get_chat_template_affixes(tokenizer: Any) -> tuple[list[int], list[int], bo
     return prefix_ids, suffix_ids, True
 
 
-def _build_task_prompt(
+def _build_task_prompt_with_meta(
     task: str,
     tokenizer: Any,
     ctx_len: int,
     seed: int,
     repo_root: Path,
-) -> tuple[torch.Tensor, Any, list[int] | None, bool]:
+    *,
+    sample_idx: int = 0,
+    base_seed: int | None = None,
+    allow_offline_fallback: bool = False,
+) -> tuple[torch.Tensor, Any, list[int] | None, bool, dict[str, Any]]:
     prefix_ids, suffix_ids, chat_applied = _get_chat_template_affixes(tokenizer)
     inner_len = max(64, ctx_len - len(prefix_ids) - len(suffix_ids))
+    perm_seed = seed if base_seed is None else base_seed
+    task_meta: dict[str, Any] = {"dataset_name": f"synthetic/{task}", "full_context_preserved": True}
 
     if task == "multi_niah":
         ids, tgt, needle_pos = build_multi_needle_prompt(tokenizer, inner_len, num_needles=4, seed=seed)
@@ -598,9 +605,29 @@ def _build_task_prompt(
         ids, tgt = build_codebase_qa_prompt(tokenizer, repo_root, inner_len, seed=seed)
         needle_pos = None
     elif task == "ruler_qa_squad":
-        ids, tgt, needle_pos = build_ruler_squad_qa_prompt(tokenizer, inner_len, seed=seed)
+        ids, tgt, needle_pos, task_meta = build_ruler_squad_qa_prompt(
+            tokenizer,
+            inner_len,
+            seed=perm_seed,
+            sample_idx=sample_idx,
+            allow_offline_fallback=allow_offline_fallback,
+        )
+    elif task == "ruler_qa_squad_closed_book":
+        ids, tgt, task_meta = build_ruler_squad_closed_book_prompt(
+            tokenizer,
+            seed=perm_seed,
+            sample_idx=sample_idx,
+            allow_offline_fallback=allow_offline_fallback,
+        )
+        needle_pos = None
     elif task == "longbench_v2":
-        ids, tgt = build_longbench_v2_prompt(tokenizer, inner_len, seed=seed)
+        ids, tgt, task_meta = build_longbench_v2_prompt(
+            tokenizer,
+            inner_len,
+            seed=perm_seed,
+            sample_idx=sample_idx,
+            allow_offline_fallback=allow_offline_fallback,
+        )
         needle_pos = None
     else:
         raise ValueError(f"Unknown task: {task}")
@@ -617,6 +644,19 @@ def _build_task_prompt(
             shift = len(prefix_ids)
             needle_pos = [p + shift for p in needle_pos]
 
+    return ids, tgt, needle_pos, chat_applied, task_meta
+
+
+def _build_task_prompt(
+    task: str,
+    tokenizer: Any,
+    ctx_len: int,
+    seed: int,
+    repo_root: Path,
+) -> tuple[torch.Tensor, Any, list[int] | None, bool]:
+    ids, tgt, needle_pos, chat_applied, _ = _build_task_prompt_with_meta(
+        task, tokenizer, ctx_len, seed, repo_root
+    )
     return ids, tgt, needle_pos, chat_applied
 
 
@@ -627,7 +667,7 @@ def _score_task_output(task: str, decoded: str, target: Any) -> float:
         return float(score_common_words(decoded, target))
     if task == "repo_qa":
         return float(score_codebase_qa(decoded, target))
-    if task == "ruler_qa_squad":
+    if task in ("ruler_qa_squad", "ruler_qa_squad_closed_book"):
         return float(score_squad_answer(decoded, target))
     if task == "longbench_v2":
         return float(score_mc_answer(decoded, str(target)))
@@ -968,8 +1008,15 @@ def main(argv: list[str] | None = None) -> None:
 
                 load_router_checkpoint(cached_model, str(spec["router_ckpt"]))
 
-        prompt_ids, target, needle_pos, chat_applied = _build_task_prompt(
-            spec["task"], tokenizer, int(spec["ctx_len"]), trial_seed, repo_root
+        prompt_ids, target, needle_pos, chat_applied, task_meta = _build_task_prompt_with_meta(
+            spec["task"],
+            tokenizer,
+            int(spec["ctx_len"]),
+            trial_seed,
+            repo_root,
+            sample_idx=int(spec.get("sample_idx", 0)),
+            base_seed=int(args.seed),
+            allow_offline_fallback=is_smoke,
         )
 
         record: dict[str, Any] = {
@@ -993,6 +1040,7 @@ def main(argv: list[str] | None = None) -> None:
             "chat_template_applied": bool(chat_applied),
             "orig_max_pos": int(orig_max_pos),
             "task": spec["task"],
+            "task_meta": task_meta,
             "context_length": int(spec["ctx_len"]),
             "actual_tokens": int(prompt_ids.shape[1]),
             "target": str(target)[:120],
