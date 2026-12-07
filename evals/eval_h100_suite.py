@@ -32,6 +32,12 @@ from evals.hard_benchmarks import (
     score_numeric_answer,
 )
 from evals.perplexity import _forward_with_cache
+from evals.real_benchmarks import (
+    build_longbench_v2_prompt,
+    build_ruler_squad_qa_prompt,
+    score_mc_answer,
+    score_squad_answer,
+)
 from evals.router_recall import _SmokeTokenizer, evaluate_router_recall_for_prompt
 from models.config import SSAConfig
 from models.hf_patch import (
@@ -94,10 +100,15 @@ def build_multi_needle_prompt(
     repeats = (filler_budget // max(1, len(filler_ids))) + 1
     haystack = (filler_ids * repeats)[:filler_budget]
 
-    depths = [
-        0.12 + 0.76 * (i / max(1, num_needles - 1)) if num_needles > 1 else 0.50
-        for i in range(num_needles)
-    ]
+    if num_needles > 1:
+        raw_d = sorted(0.06 + 0.88 * float(x) for x in torch.rand(num_needles, generator=gen).tolist())
+        depths: list[float] = []
+        for d in raw_d:
+            if depths and d < depths[-1] + 0.05:
+                d = min(0.94, depths[-1] + 0.05)
+            depths.append(d)
+    else:
+        depths = [0.06 + 0.88 * float(torch.rand(1, generator=gen).item())]
 
     tokens: list[int] = []
     target_positions: list[int] = []
@@ -129,11 +140,20 @@ def build_multihop_qa_prompt(
     def _rand_token() -> str:
         return str(int(torch.randint(10000, 99999, (1,), generator=gen).item()))
 
+    eng_names = ["Alice", "Clara", "David", "Elena", "Marcus", "Nadia"]
+    proj_names = ["Orbit", "Helios", "Vega", "Pulse", "Atlas", "Orion"]
+    fac_names = ["Sector", "Vault", "Beacon", "Delta", "Apex", "Core"]
+    e0 = eng_names[int(torch.randint(0, len(eng_names), (1,), generator=gen).item())]
+    p0 = proj_names[int(torch.randint(0, len(proj_names), (1,), generator=gen).item())]
+    f0 = fac_names[int(torch.randint(0, len(fac_names), (1,), generator=gen).item())]
+    tag0 = int(torch.randint(10, 99, (1,), generator=gen).item())
+    t_eng, t_proj, t_fac = f"{e0}_{tag0}", f"{p0}_{tag0}", f"{f0}_{tag0}"
+
     target_code = _rand_token()
     facts_by_hop: list[list[str]] = [[], [], []]
-    facts_by_hop[0].append(f"Engineer Alice_0 leads Project Orbit_0.")
-    facts_by_hop[1].append(f"Project Orbit_0 runs in Facility Sector_0.")
-    facts_by_hop[2].append(f"Facility Sector_0 uses access token {target_code}.")
+    facts_by_hop[0].append(f"Engineer {t_eng} leads Project {t_proj}.")
+    facts_by_hop[1].append(f"Project {t_proj} runs in Facility {t_fac}.")
+    facts_by_hop[2].append(f"Facility {t_fac} uses access token {target_code}.")
 
     for d in range(1, num_distractors + 1):
         d_code = _rand_token()
@@ -144,7 +164,7 @@ def build_multihop_qa_prompt(
     hop_chunks = [_encode(tokenizer, " " + " ".join(hop) + " ") for hop in facts_by_hop]
     query_text = (
         "\nFollow the 3-hop facts above: Engineer -> Project -> Facility -> Access Token. "
-        "What is the exact 5-digit access token for the facility where Engineer Alice_0's project runs? "
+        f"What is the exact 5-digit access token for the facility where Engineer {t_eng}'s project runs? "
         "Answer with only the number:"
     )
     query_ids = _encode(tokenizer, query_text)
@@ -156,7 +176,12 @@ def build_multihop_qa_prompt(
     repeats = (filler_budget // max(1, len(filler_ids))) + 1
     haystack = (filler_ids * repeats)[:filler_budget]
 
-    depths = [0.18, 0.50, 0.82]
+    raw_d = sorted(0.06 + 0.88 * float(x) for x in torch.rand(3, generator=gen).tolist())
+    depths: list[float] = []
+    for d_val in raw_d:
+        if depths and d_val < depths[-1] + 0.05:
+            d_val = min(0.94, depths[-1] + 0.05)
+        depths.append(d_val)
     tokens: list[int] = []
     prev = 0
     for depth, chunk in zip(depths, hop_chunks):
@@ -263,13 +288,80 @@ def append_trial_checkpoint(
                 continue
 
 
+def wilson_ci(mean_acc: float, n: int, z: float = 1.96) -> tuple[float, float]:
+    """Return 95% Wilson score interval `(lo, hi)` in `[0, 1]` for `n` trials."""
+    if n <= 0:
+        return 0.0, 0.0
+    p = max(0.0, min(1.0, float(mean_acc)))
+    z2 = z * z
+    denom = 1.0 + z2 / n
+    center = (p + z2 / (2.0 * n)) / denom
+    half = (z * math.sqrt((p * (1.0 - p) + z2 / (4.0 * n)) / n)) / denom
+    return max(0.0, center - half), min(1.0, center + half)
+
+
 def render_h100_markdown_report(rows: list[dict[str, Any]]) -> str:
-    """Render separated Pure-GPU, CPU-Offload, and Router-Recall Markdown tables."""
+    """Render Paired Summary (when n > 1), Pure-GPU, CPU-Offload, and Router-Recall tables."""
     pure_gpu = [r for r in rows if r.get("storage_tier") == "pure_gpu"]
     cpu_offload = [r for r in rows if r.get("storage_tier") == "cpu_offload"]
     recall_rows = [r for r in rows if isinstance(r.get("router_recall"), dict)]
 
     parts: list[str] = []
+
+    # Group by (model, ctx, task, mode, k_max, mitigation, router_type, storage_tier) for Table 0 when n > 1
+    groups: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+    dense_by_prompt: dict[tuple[str, int, str, int], float] = {}
+    for r in rows:
+        if r.get("status") != "ok":
+            continue
+        gk = (
+            r["model_id"],
+            int(r["context_length"]),
+            r["task"],
+            r["mode"],
+            int(r.get("k_max", 0)),
+            r.get("rope_mitigation", "none"),
+            r.get("router_type", "envelope"),
+            r.get("storage_tier", "pure_gpu"),
+        )
+        groups.setdefault(gk, []).append(r)
+        if r["mode"] == "dense_fa2":
+            dense_by_prompt[(r["model_id"], int(r["context_length"]), r["task"], int(r.get("seed", 0)))] = float(
+                r["accuracy"]
+            )
+
+    if any(len(g) > 1 for g in groups.values()):
+        parts.append("## Table 0 — Paired Summary (Mean Acc, 95% Wilson CI, Paired Δ vs Dense)\n")
+        parts.append(
+            "| Model | Ctx | Task | Mode | k_max | Router | Storage | n | Acc (95% CI) | Paired Δ vs Dense | Mean TTFT (s) | Peak VRAM (GiB) |"
+        )
+        parts.append(
+            "| :--- | ---: | :--- | :--- | ---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: |"
+        )
+        for gk, grp in groups.items():
+            model_id, ctx, task, mode, kmax, _, rtype, stier = gk
+            n = len(grp)
+            acc = sum(float(x["accuracy"]) for x in grp) / n
+            lo, hi = wilson_ci(acc, n)
+            paired_deltas = [
+                float(x["accuracy"]) - dense_by_prompt[(model_id, ctx, task, int(x.get("seed", 0)))]
+                for x in grp
+                if mode != "dense_fa2" and (model_id, ctx, task, int(x.get("seed", 0))) in dense_by_prompt
+            ]
+            if mode == "dense_fa2":
+                delta_str = "ref"
+            elif paired_deltas:
+                d_mean = sum(paired_deltas) / len(paired_deltas)
+                delta_str = f"{d_mean * 100:+.1f} pts (n={len(paired_deltas)})"
+            else:
+                delta_str = "-"
+            mean_ttft = sum(float(x["prefill_s"]) for x in grp) / n
+            peak_vram = max(float(x["total_peak_alloc_gib"]) for x in grp)
+            parts.append(
+                f"| {model_id} | {ctx:,} | {task} | {mode} | {kmax} | {rtype} | {stier} | {n} | "
+                f"{acc * 100:.1f}% ({lo * 100:.1f}–{hi * 100:.1f}%) | {delta_str} | {mean_ttft:.2f} | {peak_vram:.2f} |"
+            )
+        parts.append("")
 
     parts.append("## Table 1 — Pure-GPU Apples-to-Apples (`unified_zero_copy` vs. `dense_fa2`)\n")
     if pure_gpu:
@@ -505,6 +597,11 @@ def _build_task_prompt(
     elif task == "repo_qa":
         ids, tgt = build_codebase_qa_prompt(tokenizer, repo_root, inner_len, seed=seed)
         needle_pos = None
+    elif task == "ruler_qa_squad":
+        ids, tgt, needle_pos = build_ruler_squad_qa_prompt(tokenizer, inner_len, seed=seed)
+    elif task == "longbench_v2":
+        ids, tgt = build_longbench_v2_prompt(tokenizer, inner_len, seed=seed)
+        needle_pos = None
     else:
         raise ValueError(f"Unknown task: {task}")
 
@@ -530,6 +627,10 @@ def _score_task_output(task: str, decoded: str, target: Any) -> float:
         return float(score_common_words(decoded, target))
     if task == "repo_qa":
         return float(score_codebase_qa(decoded, target))
+    if task == "ruler_qa_squad":
+        return float(score_squad_answer(decoded, target))
+    if task == "longbench_v2":
+        return float(score_mc_answer(decoded, str(target)))
     raise ValueError(f"Unknown task: {task}")
 
 
@@ -608,27 +709,43 @@ def _tier_trial_specs(args: argparse.Namespace) -> list[dict[str, Any]]:
         sbs = [int(x.strip()) for x in args.superblock_sizes.split(",") if x.strip()] if args.superblock_sizes else [1024]
         recall_flag = bool(args.log_router_recall)
 
+    kmax_list = (
+        [int(x.strip()) for x in args.k_max_list.split(",") if x.strip()]
+        if getattr(args, "k_max_list", None)
+        else [None]
+    )
+    num_samples = max(1, int(getattr(args, "num_samples", 1)))
+    r_type = getattr(args, "router_type", None)
+    r_ckpt = getattr(args, "router_ckpt", None)
+
     specs: list[dict[str, Any]] = []
     for ctx in ctx_lens:
         for mode in modes:
             m_list = ["none"] if mode == "dense_fa2" else mits
             sb_list = [sbs[0]] if mode == "dense_fa2" else sbs
-            for sb in sb_list:
-                for mit in m_list:
-                    for task in tasks:
-                        specs.append(
-                            {
-                                "mode": mode,
-                                "ctx_len": ctx,
-                                "task": task,
-                                "mitigation": mit,
-                                "sb_size": sb,
-                                "k0": args.top_k_superblocks,
-                                "kv_backend": args.kv_backend,
-                                "hot_blks": args.gpu_hot_blocks,
-                                "recall": recall_flag and (mode != "dense_fa2") and (task == "multi_niah"),
-                            }
-                        )
+            km_list = [None] if mode == "dense_fa2" else kmax_list
+            for km in km_list:
+                for sb in sb_list:
+                    for mit in m_list:
+                        for task in tasks:
+                            for s_idx in range(num_samples):
+                                specs.append(
+                                    {
+                                        "mode": mode,
+                                        "ctx_len": ctx,
+                                        "task": task,
+                                        "mitigation": mit,
+                                        "sb_size": sb,
+                                        "k0": args.top_k_superblocks,
+                                        "k_max": km,
+                                        "router_type": r_type,
+                                        "router_ckpt": r_ckpt,
+                                        "kv_backend": args.kv_backend,
+                                        "hot_blks": args.gpu_hot_blocks,
+                                        "sample_idx": s_idx,
+                                        "recall": recall_flag and (mode != "dense_fa2") and (task in ("multi_niah", "ruler_qa_squad")),
+                                    }
+                                )
     return specs
 
 
@@ -670,6 +787,10 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mitigations", type=str, default=None)
     parser.add_argument("--superblock-sizes", type=str, default=None)
     parser.add_argument("--top-k-superblocks", type=int, default=64)
+    parser.add_argument("--k-max-list", type=str, default=None, help="Optional comma-separated k_max sweep values (e.g. 64,128,256,512).")
+    parser.add_argument("--router-type", type=str, default=None, choices=["envelope", "hybrid_cmp", "lightning_fp8"])
+    parser.add_argument("--router-ckpt", type=str, default=None, help="Optional Stage-1 distilled router checkpoint (.pt).")
+    parser.add_argument("--num-samples", type=int, default=1, help="Number of paired seeds per cell (seed, seed+1, ...).")
     parser.add_argument("--kv-backend", type=str, default="auto", choices=["auto", "unified_zero_copy", "offload_lossless", "evict_sublinear"])
     parser.add_argument("--gpu-hot-blocks", type=int, default=None)
     parser.add_argument("--chunk-size", type=int, default=8192)
@@ -765,11 +886,18 @@ def main(argv: list[str] | None = None) -> None:
             print(f"[INFO] Received signal {_STOP_SIGNAL}; stopping cleanly after checkpoint.", flush=True)
             break
 
+        trial_seed = int(args.seed) + int(spec.get("sample_idx", 0))
         trial_id = (
             f"{model_id}|{spec['mode']}|ctx={spec['ctx_len']}|{spec['task']}|"
             f"mit={spec['mitigation']}|sb={spec['sb_size']}|k0={spec['k0']}|"
-            f"kvb={spec['kv_backend']}|hot={spec['hot_blks']}|seed={args.seed}"
+            f"kvb={spec['kv_backend']}|hot={spec['hot_blks']}|seed={trial_seed}"
         )
+        if spec.get("k_max") is not None:
+            trial_id += f"|kmax={spec['k_max']}"
+        if spec.get("router_type") is not None:
+            trial_id += f"|rt={spec['router_type']}"
+        if spec.get("router_ckpt"):
+            trial_id += f"|rckpt={Path(str(spec['router_ckpt'])).stem}"
         if trial_id in completed_ids:
             continue
 
@@ -828,14 +956,20 @@ def main(argv: list[str] | None = None) -> None:
                 kv_dtype=kv_dt,  # type: ignore[arg-type]
                 superblock_size=int(spec["sb_size"]),
                 top_k_superblocks=int(spec["k0"]),
+                k_max=int(spec["k_max"]) if spec.get("k_max") is not None else base_cfg.k_max,
+                router_type=spec["router_type"] if spec.get("router_type") is not None else base_cfg.router_type,  # type: ignore[arg-type]
                 rope_mitigation=spec["mitigation"],  # type: ignore[arg-type]
                 envelope_lambda=lam,
                 max_context_length=max(base_cfg.max_context_length, int(spec["ctx_len"]) + 64),
             )
             patch_hf_model_with_ssa(cached_model, ssa_cfg_run, apply_yarn=False)
+            if spec.get("router_ckpt"):
+                from training.train_ssa import load_router_checkpoint
+
+                load_router_checkpoint(cached_model, str(spec["router_ckpt"]))
 
         prompt_ids, target, needle_pos, chat_applied = _build_task_prompt(
-            spec["task"], tokenizer, int(spec["ctx_len"]), args.seed, repo_root
+            spec["task"], tokenizer, int(spec["ctx_len"]), trial_seed, repo_root
         )
 
         record: dict[str, Any] = {
@@ -849,6 +983,7 @@ def main(argv: list[str] | None = None) -> None:
             "storage_tier": storage_tier,
             "gpu_hot_blocks_per_head": hot_blks,
             "router_type": ssa_cfg_run.router_type if ssa_cfg_run else "dense",
+            "router_ckpt": str(spec["router_ckpt"]) if spec.get("router_ckpt") else None,
             "rope_mitigation": spec["mitigation"],
             "superblock_size": int(spec["sb_size"]),
             "top_k_superblocks": int(spec["k0"]),
@@ -861,9 +996,10 @@ def main(argv: list[str] | None = None) -> None:
             "context_length": int(spec["ctx_len"]),
             "actual_tokens": int(prompt_ids.shape[1]),
             "target": str(target)[:120],
-            "seed": int(args.seed),
+            "seed": int(trial_seed),
         }
 
+        trial_max_new = max(max_new_tokens, 128) if (spec["task"] == "repo_qa" and not is_smoke) else max_new_tokens
         try:
             decoded, stats = _run_single_trial_inference(
                 cached_model,
@@ -874,7 +1010,7 @@ def main(argv: list[str] | None = None) -> None:
                 kv_backend_actual=kv_backend_actual,
                 gpu_hot_blocks=hot_blks,
                 chunk_size=chunk_size,
-                max_new_tokens=max_new_tokens,
+                max_new_tokens=trial_max_new,
             )
             acc = _score_task_output(spec["task"], decoded, target)
             record.update(stats)

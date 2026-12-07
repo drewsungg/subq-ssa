@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
+from pathlib import Path
+from typing import Any
 
 import torch
 from torch.utils.data import Dataset, IterableDataset
@@ -203,3 +205,89 @@ class PackedLongContextDataset(IterableDataset[dict[str, torch.Tensor]]):
                     yield {"input_ids": sample["input_ids"], "labels": sample["labels"]}
                 else:
                     yield {"input_ids": chunk.clone(), "labels": chunk.clone()}
+
+
+class RealTextChunkDataset(Dataset[dict[str, torch.Tensor]]):
+    """Fixed-length tokenized real-text chunks with deterministic document-level train/val split."""
+
+    def __init__(
+        self,
+        tokenizer: Any,
+        seq_len: int,
+        *,
+        source: str = "local_dir",
+        data_path: str | Path | None = None,
+        split: str = "train",
+        val_fraction: float = 0.1,
+        max_chunks: int = 256,
+        seed: int = 0,
+    ) -> None:
+        if split not in ("train", "val"):
+            raise ValueError(f"split must be 'train' or 'val', got {split!r}.")
+        self.seq_len = int(seq_len)
+        docs = self._load_documents(source=source, data_path=data_path)
+        if not docs:
+            raise ValueError(f"No documents found for RealTextChunkDataset(source={source}, data_path={data_path}).")
+
+        gen = torch.Generator(device="cpu").manual_seed(seed)
+        perm = torch.randperm(len(docs), generator=gen).tolist()
+        shuffled = [docs[i] for i in perm]
+        n_val = max(1, int(round(len(shuffled) * val_fraction))) if len(shuffled) > 1 else 0
+        chosen_docs = shuffled[n_val:] if (split == "train" or n_val == 0) else shuffled[:n_val]
+
+        token_buf: list[int] = []
+        target_tokens = max_chunks * self.seq_len
+        for doc in chosen_docs:
+            ids = list(tokenizer.encode(doc, add_special_tokens=False))
+            if ids:
+                token_buf.extend(ids)
+                if len(token_buf) >= target_tokens:
+                    break
+
+        if len(token_buf) < self.seq_len:
+            reps = (self.seq_len // max(1, len(token_buf))) + 1
+            token_buf = (token_buf * reps)[: self.seq_len]
+
+        n_chunks = min(max_chunks, len(token_buf) // self.seq_len)
+        flat = torch.tensor(token_buf[: n_chunks * self.seq_len], dtype=torch.long)
+        self.chunks = flat.view(n_chunks, self.seq_len)
+
+    @staticmethod
+    def _load_documents(*, source: str, data_path: str | Path | None) -> list[str]:
+        if source == "local_dir":
+            root = Path(data_path) if data_path is not None else Path.cwd()
+            exts = {".py", ".md", ".txt", ".yaml", ".yml"}
+            docs: list[str] = []
+            for p in sorted(root.rglob("*")):
+                if p.is_file() and p.suffix.lower() in exts and ".git" not in p.parts:
+                    txt = p.read_text(encoding="utf-8", errors="ignore").strip()
+                    if len(txt) >= 100:
+                        docs.append(txt)
+            return docs
+        if source == "wikitext":
+            from datasets import load_dataset
+
+            ds = load_dataset("Salesforce/wikitext", "wikitext-103-raw-v1", split="train")
+            docs = []
+            cur: list[str] = []
+            for row in ds:
+                line = str(row.get("text", "")).strip()
+                if not line:
+                    if cur and sum(len(x) for x in cur) >= 200:
+                        docs.append("\n".join(cur))
+                        cur = []
+                        if len(docs) >= 2000:
+                            break
+                else:
+                    cur.append(line)
+            if cur:
+                docs.append("\n".join(cur))
+            return docs
+        raise ValueError(f"Unknown RealTextChunkDataset source: {source!r}.")
+
+    def __len__(self) -> int:
+        return int(self.chunks.shape[0])
+
+    def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
+        c = self.chunks[idx]
+        return {"input_ids": c, "labels": c.clone()}

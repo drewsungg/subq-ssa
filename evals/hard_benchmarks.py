@@ -66,8 +66,13 @@ def build_variable_tracking_prompt(
     query_ids = _encode(tokenizer, query_text)
     filler_ids = _encode(tokenizer, _FILLER_TEXT)
 
-    # Interleave statements across depth fractions [0.12, 0.35, 0.60, 0.85]
-    hop_depths = [0.12 + 0.73 * (i / max(1, num_hops - 1)) for i in range(num_hops)]
+    # Interleave statements across randomized sorted depth fractions in [0.06, 0.94]
+    raw_depths = sorted(0.06 + 0.88 * float(x) for x in torch.rand(num_hops, generator=gen).tolist())
+    hop_depths: list[float] = []
+    for d in raw_depths:
+        if hop_depths and d < hop_depths[-1] + 0.05:
+            d = min(0.94, hop_depths[-1] + 0.05)
+        hop_depths.append(d)
     hop_chunks: list[list[int]] = []
     for h_idx in range(num_hops):
         stmt = " ".join(f"{chains[c][h_idx][0]} = {chains[c][h_idx][1]};" for c in range(len(chains)))
@@ -166,6 +171,7 @@ def build_codebase_qa_prompt(
     seed: int = 0,
 ) -> tuple[torch.Tensor, list[tuple[str, str]]]:
     """Build a real-codebase multi-fact QA prompt from `subq-ssa` source files."""
+    gen = torch.Generator(device="cpu").manual_seed(seed)
     target_files = [
         ("kernels/fp8_quant.py", "_FP8_E4M3_MAX", "448"),
         ("models/config.py", "superblock_size", "4096"),
@@ -179,6 +185,8 @@ def build_codebase_qa_prompt(
         "evals/bench_kernels.py",
         "README.md",
     ]
+    perm = torch.randperm(len(padding_files), generator=gen).tolist()
+    padding_files = [padding_files[i] for i in perm]
 
     pad_texts = []
     for rel in padding_files:
@@ -213,7 +221,12 @@ def build_codebase_qa_prompt(
     repeats = (pad_budget // max(1, len(pad_ids))) + 1
     haystack = (pad_ids * repeats)[:pad_budget]
 
-    depths = [0.15, 0.40, 0.65, 0.85]
+    raw_depths = sorted(0.06 + 0.88 * float(x) for x in torch.rand(len(target_chunks), generator=gen).tolist())
+    depths: list[float] = []
+    for d in raw_depths:
+        if depths and d < depths[-1] + 0.05:
+            d = min(0.94, depths[-1] + 0.05)
+        depths.append(d)
     tokens: list[int] = []
     prev = 0
     for d, chunk in zip(depths, target_chunks):

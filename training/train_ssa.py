@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import json
 from collections.abc import Iterable
 from itertools import cycle
@@ -16,7 +17,7 @@ from torch.utils.data import DataLoader
 from models.config import SSAConfig
 from models.hf_patch import patch_hf_model_with_ssa
 from training.curriculum import ProgressiveLengthCurriculum
-from training.dataset import SyntheticNeedleDataset
+from training.dataset import RealTextChunkDataset, SyntheticNeedleDataset
 from training.losses import (
     compute_ssa_training_loss,
     compute_teacher_block_mass,
@@ -255,12 +256,83 @@ def train_stage2_sparse_adapt(
     }
 
 
+def save_router_checkpoint(
+    model: nn.Module,
+    path: str | Path,
+    meta: dict[str, Any] | None = None,
+) -> Path:
+    """Save only SSA router (and optional gate_proj) weights + metadata (~3-6 MB)."""
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    router_state = {
+        name: param.detach().cpu()
+        for name, param in model.named_parameters()
+        if ".self_attn.router." in name or ".self_attn.gate_proj." in name
+    }
+    if not router_state:
+        raise RuntimeError("No SSA router parameters found to save.")
+    torch.save({"router_state": router_state, "meta": meta or {}}, out_path)
+    return out_path
+
+
+def load_router_checkpoint(model: nn.Module, path: str | Path) -> dict[str, Any]:
+    """Load saved SSA router weights onto a patched HF model."""
+    ckpt = torch.load(Path(path), map_location="cpu", weights_only=True)
+    router_state = ckpt.get("router_state", ckpt) if isinstance(ckpt, dict) else ckpt
+    missing, unexpected = model.load_state_dict(router_state, strict=False)
+    _ = missing
+    if unexpected:
+        raise RuntimeError(f"Unexpected router checkpoint keys: {unexpected[:5]}")
+    return ckpt.get("meta", {}) if isinstance(ckpt, dict) else {}
+
+
+@torch.no_grad()
+def evaluate_router_kl_loss(
+    model: nn.Module,
+    dataloader: Iterable[Any],
+    *,
+    max_batches: int = 8,
+    q_chunk_tokens: int = 512,
+    device: torch.device | str | None = None,
+) -> float:
+    """Measure mean Stage-1 router KL loss on a held-out validation dataloader."""
+    dev = _resolve_device(model, device)
+    model.eval()
+    ssa_modules = get_ssa_attention_modules(model)
+    for attn in ssa_modules:
+        attn.store_router_output = True
+        attn.store_teacher_qk = True
+
+    vals: list[float] = []
+    try:
+        for b_idx, batch in enumerate(dataloader):
+            if b_idx >= max_batches:
+                break
+            input_ids, _ = _extract_batch(batch, dev)
+            _ = model(input_ids=input_ids, use_cache=False)
+            layer_kls = _compute_layer_kl_losses(ssa_modules, q_chunk_tokens=q_chunk_tokens)
+            if layer_kls:
+                vals.append(float(torch.stack(layer_kls).mean().item()))
+            for attn in ssa_modules:
+                attn.clear_cached_diagnostics()
+    finally:
+        for attn in ssa_modules:
+            attn.store_router_output = False
+            attn.store_teacher_qk = False
+            attn.clear_cached_diagnostics()
+    return sum(vals) / max(1, len(vals))
+
+
 def _build_cli_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Open-SSA Stage-1 & Stage-2 training runner.")
     parser.add_argument("--model", type=str, default="Qwen/Qwen3-8B", help="HF model ID or local path.")
     parser.add_argument("--toy", action="store_true", help="Use a small 2-layer toy Qwen3 model.")
     parser.add_argument("--config", type=str, default="configs/ssa_qwen3_8b_4m.yaml", help="SSAConfig YAML.")
     parser.add_argument("--stage", choices=["1_distill", "2_adapt"], default="1_distill")
+    parser.add_argument("--dataset", choices=["synthetic", "wikitext", "local_dir"], default="synthetic")
+    parser.add_argument("--data-path", type=str, default=None, help="Directory for --dataset local_dir.")
+    parser.add_argument("--router-type", type=str, default=None, choices=["envelope", "hybrid_cmp", "lightning_fp8"])
+    parser.add_argument("--save-router-only", action="store_true", help="Save lightweight router_ckpt.pt only.")
     parser.add_argument("--steps", type=int, default=20)
     parser.add_argument("--seq-len", type=int, default=512)
     parser.add_argument("--batch-size", type=int, default=1)
@@ -302,29 +374,58 @@ def main(argv: list[str] | None = None) -> None:
             n_window_blocks=2,
             k_min=1,
             k_max=4,
-            router_type="lightning_fp8" if args.stage == "1_distill" else "hybrid_cmp",
+            router_type=args.router_type or ("lightning_fp8" if args.stage == "1_distill" else "hybrid_cmp"),  # type: ignore[arg-type]
             fusion_mode="unified" if args.stage == "1_distill" else "gated_tripath",
             enable_duo_attention=False,
             max_context_length=max(32_768, args.seq_len),
         )
         vocab_size = 1024
+        tokenizer: Any = None
     else:
-        from transformers import AutoModelForCausalLM
+        from transformers import AutoModelForCausalLM, AutoTokenizer
 
         ssa_cfg = SSAConfig.from_yaml(args.config)
+        if args.router_type is not None:
+            ssa_cfg = replace(ssa_cfg, router_type=args.router_type)  # type: ignore[arg-type]
+        elif args.stage == "1_distill" and ssa_cfg.router_type == "envelope":
+            ssa_cfg = replace(ssa_cfg, router_type="lightning_fp8")
         model = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype=dtype).to(device)
+        tokenizer = AutoTokenizer.from_pretrained(args.model) if args.dataset != "synthetic" else None
         vocab_size = int(model.config.vocab_size)
 
     patch_hf_model_with_ssa(model, ssa_cfg, apply_yarn=args.apply_yarn)
-    dataset = SyntheticNeedleDataset(
-        num_samples=max(4, args.batch_size * 4),
-        seq_len=args.seq_len,
-        vocab_size=vocab_size,
-    )
+    val_loader: DataLoader[Any] | None = None
+    if args.dataset == "synthetic":
+        dataset: Any = SyntheticNeedleDataset(
+            num_samples=max(4, args.batch_size * 4),
+            seq_len=args.seq_len,
+            vocab_size=vocab_size,
+        )
+    else:
+        assert tokenizer is not None
+        dataset = RealTextChunkDataset(
+            tokenizer,
+            args.seq_len,
+            source=args.dataset,
+            data_path=args.data_path,
+            split="train",
+            max_chunks=max(16, args.steps * args.batch_size),
+        )
+        val_ds = RealTextChunkDataset(
+            tokenizer,
+            args.seq_len,
+            source=args.dataset,
+            data_path=args.data_path,
+            split="val",
+            max_chunks=8,
+        )
+        val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False)
     loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=True)
 
     if args.stage == "1_distill":
         metrics = train_stage1_router_distillation(model, loader, num_steps=args.steps, lr=args.lr, device=device)
+        if val_loader is not None:
+            metrics["val_kl_loss"] = evaluate_router_kl_loss(model, val_loader, device=device)
     else:
         metrics = train_stage2_sparse_adapt(
             model,
@@ -338,7 +439,19 @@ def main(argv: list[str] | None = None) -> None:
 
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    torch.save(model.state_dict(), out_dir / "ssa_router_or_model.pt")
+    save_router_checkpoint(
+        model,
+        out_dir / "router_ckpt.pt",
+        meta={
+            "base_model_id": ssa_cfg.base_model_id,
+            "router_type": ssa_cfg.router_type,
+            "steps": args.steps,
+            "seq_len": args.seq_len,
+            "dataset": args.dataset,
+        },
+    )
+    if not args.save_router_only:
+        torch.save(model.state_dict(), out_dir / "ssa_router_or_model.pt")
     with (out_dir / "train_metrics.json").open("w", encoding="utf-8") as f:
         json.dump(metrics, f, indent=2)
     print(f"Saved checkpoint & metrics to {out_dir} (final_loss={metrics['final_loss']:.4f})")

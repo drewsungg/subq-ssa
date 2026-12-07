@@ -438,3 +438,183 @@ def test_chat_template_wrapping_shifts_needle_positions(tmp_path: Path) -> None:
     prefix_len = len(tok.encode("<|user|>\n"))
     assert all(p >= prefix_len for p in needle_pos)
     assert ids.shape[1] <= 520 and ids.shape[1] >= 480
+
+
+def test_wilson_ci_and_paired_summary_report() -> None:
+    """Verify exact Wilson 95% CI, paired delta computation, and Table 0 rendering."""
+    from evals.eval_h100_suite import wilson_ci
+
+    lo, hi = wilson_ci(0.5, 20)
+    assert 0.29 < lo < 0.31 and 0.69 < hi < 0.71
+    lo_1, hi_1 = wilson_ci(1.0, 50)
+    assert 0.92 < lo_1 < 0.94 and hi_1 == 1.0
+
+    rows: list[dict[str, object]] = []
+    for s in range(4):
+        rows.append(
+            {
+                "model_id": "m",
+                "context_length": 131072,
+                "task": "multi_niah",
+                "mode": "dense_fa2",
+                "k_max": 0,
+                "rope_mitigation": "none",
+                "router_type": "dense",
+                "storage_tier": "pure_gpu",
+                "status": "ok",
+                "accuracy": 1.0,
+                "prefill_s": 10.0,
+                "prefill_tok_per_s": 13107.2,
+                "decode_ms_per_tok": 20.0,
+                "total_peak_alloc_gib": 22.0,
+                "seed": s,
+            }
+        )
+        rows.append(
+            {
+                "model_id": "m",
+                "context_length": 131072,
+                "task": "multi_niah",
+                "mode": "ssa_int8",
+                "k_max": 64,
+                "rope_mitigation": "hybrid_center",
+                "router_type": "envelope",
+                "storage_tier": "pure_gpu",
+                "status": "ok",
+                "accuracy": 0.75 if s == 0 else 1.0,
+                "prefill_s": 5.0,
+                "prefill_tok_per_s": 26214.4,
+                "decode_ms_per_tok": 70.0,
+                "total_peak_alloc_gib": 20.0,
+                "seed": s,
+            }
+        )
+
+    md = render_h100_markdown_report(rows)  # type: ignore[arg-type]
+    assert "## Table 0 — Paired Summary" in md
+    assert "93.8%" in md
+    assert "-6.2 pts (n=4)" in md
+    assert "## Table 1 — Pure-GPU" in md
+
+
+def test_randomized_depths_and_real_benchmarks_offline() -> None:
+    """Verify randomized depths across seeds and offline SQuAD/LongBench-v2 prompt+scoring."""
+    from evals.eval_h100_suite import build_multi_needle_prompt, build_multihop_qa_prompt
+    from evals.hard_benchmarks import build_codebase_qa_prompt, build_variable_tracking_prompt
+    from evals.real_benchmarks import (
+        _OFFLINE_LB2_FALLBACK,
+        _OFFLINE_SQUAD_FALLBACK,
+        build_longbench_v2_prompt,
+        build_ruler_squad_qa_prompt,
+        score_mc_answer,
+        score_squad_answer,
+    )
+    from evals.router_recall import _SmokeTokenizer
+    import evals.real_benchmarks as rb
+
+    tok = _SmokeTokenizer()
+    repo_root = Path(__file__).resolve().parents[1]
+
+    _, t1, p1 = build_multi_needle_prompt(tok, 512, num_needles=4, seed=1)
+    _, t2, p2 = build_multi_needle_prompt(tok, 512, num_needles=4, seed=2)
+    assert t1 != t2 and p1 != p2
+
+    ids_vt1, v1 = build_variable_tracking_prompt(tok, 512, num_hops=4, seed=1)
+    ids_vt2, v2 = build_variable_tracking_prompt(tok, 512, num_hops=4, seed=2)
+    assert v1 != v2 and not torch.equal(ids_vt1, ids_vt2)
+
+    _, mh1 = build_multihop_qa_prompt(tok, 512, seed=1)
+    _, mh2 = build_multihop_qa_prompt(tok, 512, seed=2)
+    assert mh1 != mh2
+
+    ids_rq1, _ = build_codebase_qa_prompt(tok, repo_root, 16384, seed=1)
+    ids_rq2, _ = build_codebase_qa_prompt(tok, repo_root, 16384, seed=2)
+    assert not torch.equal(ids_rq1, ids_rq2)
+
+    # Test real_benchmarks offline deterministic behavior without network calls
+    orig_sq, orig_lb = rb._SQUAD_CACHE, rb._LONGBENCH_V2_CACHE
+    try:
+        rb._SQUAD_CACHE = list(_OFFLINE_SQUAD_FALLBACK)
+        rb._LONGBENCH_V2_CACHE = list(_OFFLINE_LB2_FALLBACK)
+        sq_ids, sq_ans, sq_pos = build_ruler_squad_qa_prompt(tok, 512, seed=11)
+        assert sq_ids.shape[1] >= 100 and len(sq_pos) > 0
+        assert score_squad_answer(f"The answer is {sq_ans[0]}.", sq_ans) == 1.0
+        assert score_squad_answer("completely wrong text", sq_ans) == 0.0
+
+        lb_ids, lb_ans = build_longbench_v2_prompt(tok, 256, seed=3)
+        assert lb_ids.shape[1] > 20 and lb_ans in ("A", "B", "C", "D")
+        assert score_mc_answer(f"Answer: {lb_ans}", lb_ans) == 1.0
+        assert score_mc_answer("Answer: Z", lb_ans) == 0.0
+    finally:
+        rb._SQUAD_CACHE, rb._LONGBENCH_V2_CACHE = orig_sq, orig_lb
+
+
+def test_stage1_real_text_router_ckpt_roundtrip(cuda_device: torch.device, tmp_path: Path) -> None:
+    """Verify RealTextChunkDataset + Stage-1 lightning_fp8 distillation + router checkpoint save/load."""
+    from torch.utils.data import DataLoader
+    from transformers import Qwen2Config, Qwen2ForCausalLM
+
+    from evals.router_recall import _SmokeTokenizer
+    from training.dataset import RealTextChunkDataset
+    from training.train_ssa import (
+        evaluate_router_kl_loss,
+        load_router_checkpoint,
+        save_router_checkpoint,
+        train_stage1_router_distillation,
+    )
+
+    data_dir = tmp_path / "corpus"
+    data_dir.mkdir()
+    for i in range(6):
+        (data_dir / f"doc_{i}.txt").write_text(
+            f"Document {i}: " + ("hierarchical sparse attention routing over key envelopes. " * 25),
+            encoding="utf-8",
+        )
+
+    tok = _SmokeTokenizer()
+    train_ds = RealTextChunkDataset(tok, seq_len=128, source="local_dir", data_path=data_dir, split="train", max_chunks=4)
+    val_ds = RealTextChunkDataset(tok, seq_len=128, source="local_dir", data_path=data_dir, split="val", max_chunks=2)
+    assert len(train_ds) >= 1 and len(val_ds) >= 1
+
+    qcfg = Qwen2Config(
+        vocab_size=512,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        max_position_embeddings=512,
+    )
+    ssa_cfg = SSAConfig(
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        qk_norm=False,
+        block_size=32,
+        superblock_size=64,
+        n_sink_blocks=1,
+        n_window_blocks=1,
+        k_min=1,
+        k_max=2,
+        router_type="lightning_fp8",
+        fusion_mode="unified",
+        enable_duo_attention=False,
+    )
+    m1 = Qwen2ForCausalLM(qcfg).to(device=cuda_device, dtype=torch.bfloat16)
+    patch_hf_model_with_ssa(m1, ssa_cfg, apply_yarn=False)
+    metrics = train_stage1_router_distillation(
+        m1, DataLoader(train_ds, batch_size=1, shuffle=True), num_steps=4, lr=1e-3, device=cuda_device
+    )
+    assert metrics["num_trainable_params"] > 0
+    val_kl = evaluate_router_kl_loss(m1, DataLoader(val_ds, batch_size=1), device=cuda_device)
+    assert math.isfinite(val_kl)
+
+    ckpt_path = save_router_checkpoint(m1, tmp_path / "router_ckpt.pt", meta={"router_type": "lightning_fp8"})
+    m2 = Qwen2ForCausalLM(qcfg).to(device=cuda_device, dtype=torch.bfloat16)
+    patch_hf_model_with_ssa(m2, ssa_cfg, apply_yarn=False)
+    meta = load_router_checkpoint(m2, ckpt_path)
+    assert meta["router_type"] == "lightning_fp8"
+    for (n1, p1), (n2, p2) in zip(m1.named_parameters(), m2.named_parameters()):
+        if ".self_attn.router." in n1:
+            assert torch.equal(p1.detach().cpu(), p2.detach().cpu())
